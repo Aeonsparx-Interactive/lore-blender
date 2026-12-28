@@ -35,13 +35,14 @@ The add-on does not bundle, download, or upgrade Lore.
 
 ## Install
 
-1. Install the extension from `dist/src-0.1.0.zip`:
-   **Edit > Preferences > Extensions > Install from Disk**, then enable
+1. Download `lore_for_blender-0.1.0.zip` from
+   [Releases](https://github.com/Aeonsparx-Interactive/lore-blender/releases),
+   then use **Edit > Preferences > Extensions > Install from Disk** and enable
    **Lore for Blender**.
 2. Alternatively, install from a terminal:
 
    ```powershell
-   blender --command extension install-file -r user_default -e dist\src-0.1.0.zip
+   blender --command extension install-file -r user_default -e dist\lore_for_blender-0.1.0.zip
    ```
 
 3. Open the add-on preferences under **Edit > Preferences > Add-ons >

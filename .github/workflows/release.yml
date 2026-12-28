@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      BLENDER_VERSION: "4.2.23"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches manifest version
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          with open("src/blender_manifest.toml", "rb") as handle:
+              manifest = tomllib.load(handle)
+
+          version = manifest["version"]
+          expected_tag = f"v{version}"
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != expected_tag:
+              sys.exit(f"Tag {tag!r} does not match manifest version {version!r} (expected {expected_tag!r})")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"VERSION={version}\n")
+              env.write(f"ZIP_NAME={manifest['id']}-{version}.zip\n")
+          print(f"Tag {tag} matches manifest version {version}")
+          PY
+
+      - name: Install Blender dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libice6 libsm6 libxfixes3 libxi6 libxrender1 \
+            libxxf86vm1 xz-utils
+
+      - name: Install Blender
+        run: |
+          url="https://download.blender.org/release/Blender4.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/blender.tar.xz"
+          mkdir -p "$HOME/blender"
+          tar -xJf "$RUNNER_TEMP/blender.tar.xz" -C "$HOME/blender"
+          rm -f "$RUNNER_TEMP/blender.tar.xz"
+          echo "$HOME/blender/blender-${BLENDER_VERSION}-linux-x64" >> "$GITHUB_PATH"
+
+      - name: Validate and build extension
+        run: |
+          find src -name '__pycache__' -type d -prune -exec rm -rf {} +
+          blender --factory-startup --command extension validate src
+          blender --factory-startup --command extension build --source-dir src --output-dir dist
+          test -f "dist/${ZIP_NAME}"
+          ls -l "dist/${ZIP_NAME}"
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 .github/scripts/extract_changelog.py \
+            --version "$VERSION" \
+            --output "$RUNNER_TEMP/release-notes.md"
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease_args=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "dist/${ZIP_NAME}" --clobber
+            gh release edit "$GITHUB_REF_NAME" \
+              --title "Lore for Blender ${VERSION}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" "dist/${ZIP_NAME}" \
+              --verify-tag \
+              --title "Lore for Blender ${VERSION}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              "${prerelease_args[@]}"
+          fi

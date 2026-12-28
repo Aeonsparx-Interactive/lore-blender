@@ -9,7 +9,7 @@ blender --factory-startup --command extension validate src
 blender --factory-startup --command extension build --source-dir src --output-dir dist
 ```
 
-The built package is `dist/src-0.1.0.zip`.
+The built package is `dist/lore_for_blender-0.1.0.zip`.
 
 ### Automated tests
 
@@ -32,7 +32,7 @@ They are not part of the extension package. They assume the extension is
 installed in `user_default` and enabled:
 
 ```powershell
-blender --command extension install-file -r user_default -e dist\src-0.1.0.zip
+blender --command extension install-file -r user_default -e dist\lore_for_blender-0.1.0.zip
 ```
 
 Typical flow:
@@ -68,3 +68,18 @@ Typical flow:
 
 Always use an isolated test profile. Do not point these scripts at a real
 project repository.
+
+### Release
+
+1. Update `version` in `src/blender_manifest.toml` and add a matching
+   `## [x.y.z] - YYYY-MM-DD` section to `CHANGELOG.md`.
+2. Push a matching tag:
+
+   ```sh
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+The `Release` GitHub Actions workflow validates and builds the extension,
+uploads the ZIP asset, and publishes a GitHub release whose description is the
+matching `CHANGELOG.md` section.
