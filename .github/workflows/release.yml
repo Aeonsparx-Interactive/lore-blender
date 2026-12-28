@@ -58,6 +58,7 @@ jobs:
       - name: Validate and build extension
         run: |
           find src -name '__pycache__' -type d -prune -exec rm -rf {} +
+          mkdir -p dist
           blender --factory-startup --command extension validate src
           blender --factory-startup --command extension build --source-dir src --output-dir dist
           test -f "dist/${ZIP_NAME}"
