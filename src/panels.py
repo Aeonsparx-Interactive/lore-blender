@@ -165,10 +165,21 @@ class LORE_PT_main(bpy.types.Panel):
                 unsaved=unsaved,
                 busy=buttons_busy,
             )
+            sync_view_avail = actions.sync_view_availability(
+                bundle,
+                unsaved=unsaved,
+                file_exists=file_exists,
+                busy=buttons_busy,
+            )
         else:
             commit_avail = actions.Availability(False)
             branch_avail = actions.Availability(False)
             discard_avail = actions.Availability(False)
+            sync_view_avail = actions.Availability(False)
+
+        sync_view_row = layout.row()
+        sync_view_row.enabled = sync_view_avail.allowed
+        sync_view_row.operator("lore.sync_view", icon="LINKED")
 
         branch_row = layout.row()
         branch_row.enabled = branch_avail.allowed

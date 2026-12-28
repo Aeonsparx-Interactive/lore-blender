@@ -17,10 +17,10 @@ import uuid
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ADDON_ROOT = PROJECT_ROOT / "lore_for_blender"
+ADDON_ROOT = PROJECT_ROOT / "src"
 sys.path.insert(0, str(ADDON_ROOT))
 
-from core import cli, models, workflows  # noqa: E402
+from core import cli, models, views, workflows  # noqa: E402
 from core.errors import LoreError  # noqa: E402
 
 
@@ -102,6 +102,67 @@ class PureCoreTests(unittest.TestCase):
         with self.assertRaises(LoreError) as caught_busy:
             cli.raise_on_failure(busy, "Testing")
         self.assertIn("Lore is busy", caught_busy.exception.summary)
+
+
+class ViewHelperTests(unittest.TestCase):
+    def setUp(self):
+        self._root = PROJECT_ROOT / ".tmp" / "view-tests" / uuid.uuid4().hex
+        self.repo = self._root / "repo"
+        (self.repo / ".lore").mkdir(parents=True)
+        (self.repo / "scenes").mkdir()
+        (self.repo / "assets").mkdir()
+        self.blend = self.repo / "scenes" / "main.blend"
+        self.blend.write_text("main\n", encoding="utf-8")
+        (self.repo / "assets" / "existing.blend").write_text("existing\n", encoding="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self._root, ignore_errors=True)
+
+    def test_missing_relative_libraries_filters_absolute_and_existing(self):
+        missing = views.missing_relative_libraries(
+            str(self.blend),
+            [
+                "//../assets/missing.blend",
+                "//..\\assets\\missing.blend",
+                "//../assets/existing.blend",
+                "C:\\library\\absolute.blend",
+                "/library/absolute.blend",
+                "\\\\server\\share\\library.blend",
+                "//../../outside.blend",
+                "relative/no-prefix.blend",
+                "//",
+            ],
+        )
+        self.assertEqual(missing, ("assets/missing.blend",))
+
+    def test_updated_view_content_preserves_existing_rules(self):
+        existing = "/*\n!/scenes/\n!/assets/existing.blend"
+        update = views.updated_view_content(
+            existing,
+            ["assets/existing.blend", "assets/missing.blend", "assets/missing.blend"],
+        )
+        self.assertEqual(update.added_rules, ("!/assets/missing.blend",))
+        self.assertEqual(
+            update.content,
+            "/*\n!/scenes/\n!/assets/existing.blend\n!/assets/missing.blend\n",
+        )
+
+        again = views.updated_view_content(update.content, ["assets/missing.blend"])
+        self.assertEqual(again.added_rules, ())
+        self.assertEqual(again.content, update.content)
+
+    def test_view_has_exclusions_distinguishes_exclusions_from_inclusions(self):
+        self.assertTrue(views.view_has_exclusions("/*\n!/scenes/\n"))
+        self.assertTrue(views.view_has_exclusions("/assets/\n!*.blend\n"))
+        self.assertFalse(views.view_has_exclusions("!/libs/asset.blend\n"))
+        self.assertFalse(views.view_has_exclusions("# comment only\n\n"))
+
+    def test_paths_missing_on_disk(self):
+        missing = views.paths_missing_on_disk(
+            self.repo,
+            ["scenes/main.blend", "assets/missing.blend", "assets\\existing.blend"],
+        )
+        self.assertEqual(missing, ("assets/missing.blend",))
 
 
 class LoreWorkflowIntegrationTests(unittest.TestCase):
@@ -307,6 +368,59 @@ class LoreWorkflowIntegrationTests(unittest.TestCase):
         with self.assertRaises(LoreError) as caught:
             workflows.commit_file(self.lore, str(self.scene), "   ")
         self.assertIn("commit message", caught.exception.summary)
+
+    def test_sync_view_requires_existing_view_filter(self):
+        with self.assertRaises(LoreError) as caught:
+            workflows.sync_view_for_libraries(self.lore, str(self.scene), ("other.txt",))
+        self.assertIn("no view filter", caught.exception.summary)
+
+    def test_sync_view_materializes_missing_libraries(self):
+        libs = self.repo / "libs"
+        libs.mkdir()
+        lib_asset = libs / "asset.blend"
+        lib_other = libs / "other.blend"
+        lib_asset.write_text("asset library\n", encoding="utf-8")
+        lib_other.write_text("other library\n", encoding="utf-8")
+        self._stage(lib_asset, lib_other)
+        self._commit_cli("Add libraries")
+
+        view_file = self._test_root / "initial.view"
+        view_file.write_text("/*\n!/scene.blend\n", encoding="utf-8")
+        self._lore("sync", "--view", str(view_file))
+        self.assertTrue(self.scene.is_file())
+        self.assertFalse(self.other.exists())
+        self.assertFalse(lib_asset.exists())
+        self.assertFalse(lib_other.exists())
+
+        outcome = workflows.sync_view_for_libraries(
+            self.lore,
+            str(self.scene),
+            ("libs\\asset.blend",),
+        )
+        self.assertEqual(outcome.added_rules, ("!/libs/asset.blend",))
+        self.assertEqual(outcome.revision_number, 2)
+        self.assertTrue(lib_asset.is_file())
+        self.assertEqual(lib_asset.read_text(encoding="utf-8"), "asset library\n")
+        self.assertFalse(lib_other.exists())
+
+        view_text = (self.repo / ".lore" / "view").read_text(encoding="utf-8")
+        self.assertIn("!/scene.blend", view_text)
+        self.assertIn("!/libs/asset.blend", view_text)
+        self.assertNotIn("!/libs/other.blend", view_text)
+        leftovers = [
+            path
+            for path in (self.repo / ".lore").iterdir()
+            if path.name.startswith("lore-blender-view-")
+        ]
+        self.assertEqual(leftovers, [])
+
+        bundle = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertEqual(bundle.snapshot.repo.branch_name, "main")
+        self.assertIsNone(bundle.snapshot.file)
+
+        with self.assertRaises(LoreError) as caught:
+            workflows.sync_view_for_libraries(self.lore, str(self.scene), ())
+        self.assertIn("No missing linked libraries", caught.exception.summary)
 
 
 if __name__ == "__main__":

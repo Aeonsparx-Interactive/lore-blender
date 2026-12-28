@@ -18,6 +18,10 @@ untracked files.
 - Switch to another local branch and reload the current `.blend` from it.
 - Discard local Lore changes to the current `.blend` and reload the
   committed copy from the current branch.
+- Sync the Lore view for missing relative linked libraries: add the
+  repository-relative paths of missing `//` library links to the workspace's
+  view filter, run `lore sync --view`, and reload the `.blend`. Absolute
+  library paths are ignored.
 - Detect the Lore executable on `PATH`, or from a user-selected path in the
   add-on preferences.
 
@@ -77,8 +81,8 @@ The panel shows:
 - the current file's Lore state;
 - a separate "Blender has unsaved changes" indicator, since Lore only knows
   what is on disk;
-- controls for **Refresh Status**, **Change Branch**, **Save & Commit**, and
-  **Discard Local Changes**.
+- controls for **Refresh Status**, **Sync View for Missing Libraries**,
+  **Change Branch**, **Save & Commit**, and **Discard Local Changes**.
 
 New sessions load status automatically on startup, file load, and file save.
 Use **Refresh Status** after another tool changes the repository.

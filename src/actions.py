@@ -103,3 +103,30 @@ def discard_availability(
     if unsaved:
         return Availability(True)
     return _blocked("No local changes to discard for this file.")
+
+
+def sync_view_availability(
+    bundle: RefreshBundle | None,
+    *,
+    unsaved: bool,
+    file_exists: bool,
+    busy: bool,
+) -> Availability:
+    if busy:
+        return _blocked("A Lore operation is in progress.")
+    if bundle is None:
+        return _blocked("Lore status is not available yet.")
+    if _merge_in_progress(bundle):
+        return _blocked("Finish the pending merge with Lore first.")
+    if unsaved:
+        return _blocked("Save or discard Blender changes before syncing the view.")
+    if not file_exists:
+        return _blocked("The .blend is missing from disk.")
+
+    file = bundle.snapshot.file
+    if file is not None:
+        if file.is_conflicted:
+            return _blocked("Resolve this file's conflict with Lore first.")
+        if file.staged or file.dirty or file.is_new or file.is_deleted:
+            return _blocked("Commit or discard this file's Lore changes before syncing the view.")
+    return Availability(True)

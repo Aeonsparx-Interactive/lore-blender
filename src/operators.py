@@ -11,7 +11,7 @@ import bpy
 from bpy.props import EnumProperty, StringProperty
 
 from . import actions, runtime
-from .core import workflows
+from .core import models, views, workflows
 from .ui_utils import shorten_middle, wrapped_lines
 
 _NO_BRANCH = "__lore_no_branch__"
@@ -29,6 +29,30 @@ def _resolution_or_report(operator, context) -> str | None:
 def _state_for_availability() -> tuple[bool, bool]:
     file_path = bpy.data.filepath
     return bool(bpy.data.is_dirty), bool(file_path and os.path.isfile(file_path))
+
+
+def _missing_library_paths() -> tuple[str, ...]:
+    """Relative linked libraries that are absent from the working tree.
+
+    Blender stores relative links with a ``//`` prefix.  Absolute paths and
+    links outside the Lore workspace are ignored by the view helper.
+    """
+
+    file_path = bpy.data.filepath
+    if not file_path:
+        return ()
+    try:
+        libraries = list(bpy.data.libraries)
+    except (AttributeError, RuntimeError):
+        return ()
+    library_paths: list[str] = []
+    for library in libraries:
+        if getattr(library, "packed_file", None) is not None:
+            continue
+        filepath = str(getattr(library, "filepath", "") or "")
+        if filepath:
+            library_paths.append(filepath)
+    return views.missing_relative_libraries(file_path, library_paths)
 
 
 def _draw_warning(layout, lines: list[str], *, icon: str = "ERROR") -> None:
@@ -699,6 +723,173 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
+    bl_idname = "lore.sync_view"
+    bl_label = "Sync View for Missing Libraries"
+    bl_description = (
+        "Add missing relative linked libraries to the Lore view and sync them into "
+        "the working tree. Absolute library paths are ignored"
+    )
+    bl_options = {"REGISTER"}
+
+    _lore_requested_paths: tuple[str, ...] = ()
+
+    def invoke(self, context, event):
+        if not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            return {"CANCELLED"}
+        if _resolution_or_report(self, context) is None:
+            return {"CANCELLED"}
+
+        unsaved, file_exists = _state_for_availability()
+        availability = actions.sync_view_availability(
+            runtime.current_bundle(),
+            unsaved=unsaved,
+            file_exists=file_exists,
+            busy=runtime.has_work(),
+        )
+        if not availability.allowed:
+            self.report({"ERROR"}, availability.reason)
+            return {"CANCELLED"}
+
+        if not _missing_library_paths():
+            runtime.set_notice(
+                "No missing linked libraries to add to the Lore view.",
+                "Every relative linked library is already on disk.",
+            )
+            return {"FINISHED"}
+
+        return context.window_manager.invoke_props_dialog(
+            self,
+            width=460,
+            title="Sync View for Missing Libraries",
+            confirm_text="Sync View",
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        file_name = os.path.basename(bpy.data.filepath)
+        layout.label(text=shorten_middle(file_name, 54), icon="FILE_BLEND")
+
+        missing = _missing_library_paths()
+        box = layout.box()
+        box.label(text=f"Missing linked libraries: {len(missing)}", icon="LINKED")
+        for relative_path in missing[:6]:
+            box.label(text=shorten_middle(relative_path, 54), icon="NONE")
+        if len(missing) > 6:
+            box.label(text=f"... and {len(missing) - 6} more")
+
+        layout.separator()
+        _draw_wrapped_alert(
+            layout,
+            "These relative library paths are added to the existing Lore view, then Lore "
+            "syncs the workspace to the branch's latest revision. Absolute library links "
+            "are ignored. The current .blend is reloaded after the sync.",
+        )
+
+    def execute(self, context):
+        if not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            return {"CANCELLED"}
+        executable = _resolution_or_report(self, context)
+        if executable is None:
+            return {"CANCELLED"}
+
+        unsaved, file_exists = _state_for_availability()
+        availability = actions.sync_view_availability(
+            runtime.current_bundle(),
+            unsaved=unsaved,
+            file_exists=file_exists,
+            busy=runtime.has_work(),
+        )
+        if not availability.allowed:
+            self.report({"ERROR"}, availability.reason)
+            return {"CANCELLED"}
+
+        missing = _missing_library_paths()
+        if not missing:
+            runtime.set_notice(
+                "No missing linked libraries to add to the Lore view.",
+                "Every relative linked library is already on disk.",
+            )
+            return {"FINISHED"}
+
+        if runtime.mutation_active() or not runtime.begin_mutation("Synchronizing the Lore view"):
+            self.report({"ERROR"}, runtime.mutation_block_reason() or "Another Lore operation is in progress.")
+            return {"CANCELLED"}
+        runtime.clear_notice()
+
+        file_path = bpy.data.filepath
+        self._lore_requested_paths = missing
+
+        def job():
+            return workflows.sync_view_for_libraries(executable, file_path, missing)
+
+        return self._start_modal_job(context, "Synchronizing the Lore view", job)
+
+    def _handle_modal_success(self, context, outcome):
+        self._remove_modal_timer()
+        runtime.end_mutation()
+
+        file_path = bpy.data.filepath
+        file_name = os.path.basename(file_path) if file_path else "the .blend"
+        requested = self._lore_requested_paths
+
+        still_missing: tuple[str, ...] = ()
+        if file_path:
+            root = models.find_repo_root(file_path)
+            if root is not None:
+                still_missing = views.paths_missing_on_disk(root, requested)
+
+        if still_missing:
+            summary = (
+                f"Synced the Lore view, but {len(still_missing)} of {len(requested)} "
+                "library link(s) are still missing."
+            )
+            detail = "\n".join(still_missing)
+            detail += "\nThey may not exist on this revision, or Lore left them out."
+            runtime.set_notice(summary, detail, is_error=True)
+        else:
+            summary = f"Synced the Lore view for {len(requested)} missing library link(s)."
+            if outcome.added_rules:
+                detail = "Added view rules:\n" + "\n".join(outcome.added_rules)
+            else:
+                detail = "The missing libraries were already listed in the Lore view."
+            runtime.set_notice(summary, detail)
+
+        if file_path and os.path.isfile(file_path):
+            error = _open_mainfile(file_path)
+            if not error:
+                runtime.request_refresh()
+                return {"FINISHED"}
+            close_error = _close_to_empty()
+            reload_detail = error
+            if close_error:
+                reload_detail += f"\nCould not close to an empty session: {close_error}"
+            runtime.set_notice(
+                f"Synced the Lore view, but {file_name} could not be reloaded.",
+                reload_detail,
+                is_error=True,
+            )
+            runtime.request_refresh()
+            return {"FINISHED"}
+
+        runtime.set_notice(
+            f"Synced the Lore view, but {file_name} is not present on disk.",
+            "Blender was closed to an empty session. Switch back or reopen the file from Lore.",
+            is_error=True,
+        )
+        error = _close_to_empty()
+        if error:
+            runtime.set_notice(
+                f"Synced the Lore view, but {file_name} is not present on disk.",
+                f"The file could not be opened, and Blender could not close the old session: {error}",
+                is_error=True,
+            )
+        runtime.request_refresh()
+        return {"FINISHED"}
+
+
 classes = (
     LORE_OT_refresh,
     LORE_OT_open_preferences,
@@ -707,4 +898,5 @@ classes = (
     LORE_OT_commit,
     LORE_OT_switch_branch,
     LORE_OT_discard,
+    LORE_OT_sync_view,
 )

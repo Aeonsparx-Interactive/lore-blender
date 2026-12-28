@@ -8,10 +8,11 @@ other than the current ``.blend``.
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
-from . import cli, models
+from . import cli, models, views
 from .errors import LoreError
 from .models import BranchEntry, FileStatus, RepoInfo, RepositorySnapshot
 
@@ -20,6 +21,7 @@ STAGE_ACTION = "Staging the current file"
 COMMIT_ACTION = "Committing the current file"
 SWITCH_ACTION = "Switching branches"
 DISCARD_ACTION = "Restoring the file from Lore"
+VIEW_ACTION = "Synchronizing the Lore view"
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,12 @@ class DiscardOutcome:
     reset_ran: bool
 
 
+@dataclass(frozen=True)
+class SyncViewOutcome:
+    added_rules: tuple[str, ...]
+    revision_number: int
+
+
 def _working_directory(blend_file: str) -> str:
     directory = os.path.dirname(os.path.abspath(blend_file))
     if not os.path.isdir(directory):
@@ -58,6 +66,16 @@ def _working_directory(blend_file: str) -> str:
 
 def _relative_path(blend_file: str) -> str | None:
     return models.relative_path_for_file(blend_file)
+
+
+def _require_repo_root(blend_file: str) -> str:
+    root = models.find_repo_root(blend_file)
+    if root is None:
+        raise LoreError(
+            "Could not find the Lore workspace for the current file.",
+            "The file must live under a directory containing a .lore folder.",
+        )
+    return os.fspath(root)
 
 
 def _require_relative_path(blend_file: str) -> str:
@@ -360,6 +378,99 @@ def discard_file(executable: str, blend_file: str) -> DiscardOutcome:
         had_local_changes=file_status.has_content_change or was_staged,
         was_staged=was_staged,
         reset_ran=True,
+    )
+
+
+def sync_view_for_libraries(
+    executable: str,
+    blend_file: str,
+    missing_relative_paths: Sequence[str],
+) -> SyncViewOutcome:
+    """Add missing library paths to the instance view and sync them to disk.
+
+    The instance's existing view is extended: every missing relative library
+    gets an anchored re-inclusion rule appended, and Lore writes the resulting
+    filter itself through ``lore sync --view``.  A workspace without a view
+    filter is left untouched because it already materializes the whole
+    repository.
+    """
+
+    paths: list[str] = []
+    seen: set[str] = set()
+    for relative_path in missing_relative_paths:
+        normalized = str(relative_path or "").replace("\\", "/").strip("/")
+        if not normalized:
+            continue
+        key = models.path_key(normalized)
+        if key in seen:
+            continue
+        seen.add(key)
+        paths.append(normalized)
+    if not paths:
+        raise LoreError("No missing linked libraries to add to the Lore view.")
+
+    root = _require_repo_root(blend_file)
+    existing_view = views.read_instance_view(root)
+    if existing_view is None:
+        raise LoreError(
+            "This Lore workspace has no view filter.",
+            "The whole repository is already materialized, so there is no view to update.",
+        )
+    if not views.view_has_exclusions(existing_view):
+        raise LoreError(
+            "The Lore view filter has no exclusions.",
+            "A view that only re-includes paths has no effect; add an exclusion such as "
+            "'/*' or '/path' to the view first.",
+        )
+
+    update = views.updated_view_content(existing_view, paths)
+    cwd = _working_directory(blend_file)
+    lore_directory = os.path.join(root, ".lore")
+    temp_path = ""
+    try:
+        try:
+            handle = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix="lore-blender-view-",
+                suffix=".view",
+                dir=lore_directory,
+                delete=False,
+            )
+        except OSError as exc:
+            raise LoreError("The Lore view filter could not be written.", str(exc)) from exc
+        temp_path = handle.name
+        try:
+            handle.write(update.content)
+        finally:
+            handle.close()
+
+        result = cli.run_lore(
+            executable,
+            ["sync", "--view", temp_path],
+            cwd=cwd,
+        )
+        cli.raise_on_failure(result, VIEW_ACTION)
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+    revision_number = 0
+    for event in result.events_named("revisionSyncRevision"):
+        data = event.get("data")
+        if isinstance(data, dict):
+            try:
+                revision_number = int(data.get("revisionNumber") or 0)
+            except (TypeError, ValueError):
+                revision_number = 0
+
+    return SyncViewOutcome(
+        added_rules=update.added_rules,
+        revision_number=revision_number,
     )
 
 

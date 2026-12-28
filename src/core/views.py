@@ -1,0 +1,149 @@
+"""Lore view-filter helpers for missing linked Blender libraries.
+
+Lore's view filter (``.lore/view`` in the repository instance) decides which
+paths are materialized in the working tree.  Blender stores relative links to
+other ``.blend`` libraries as ``//``-prefixed paths; a missing library whose
+repository-relative path is outside the view can be restored by adding a
+re-inclusion rule for it and running ``lore sync --view <file>``.
+
+Everything here is ``bpy``-free so path mapping and view merging can be tested
+without Blender.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Iterable, Sequence
+
+from . import models
+from .errors import LoreError
+
+
+def instance_view_path(repo_root: str | os.PathLike[str]) -> str:
+    return os.path.join(os.fspath(repo_root), ".lore", "view")
+
+
+def read_instance_view(repo_root: str | os.PathLike[str]) -> str | None:
+    """Return the instance's current view filter text, or None if unset."""
+
+    path = instance_view_path(repo_root)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise LoreError("The Lore view filter could not be read.", str(exc)) from exc
+
+
+def _resolve_relative_link(blend_file: str, library_path: str) -> str | None:
+    """Resolve one ``//``-relative library link to an absolute path.
+
+    Absolute links, and anything not using Blender's ``//`` relative prefix,
+    return None and are ignored by the caller.
+    """
+
+    if not library_path or not library_path.startswith("//"):
+        return None
+    suffix = library_path[2:].replace("\\", "/").strip()
+    parts = [part for part in suffix.split("/") if part]
+    if not parts:
+        return None
+    blend_directory = os.path.dirname(os.path.abspath(blend_file))
+    return os.path.normpath(os.path.join(blend_directory, *parts))
+
+
+def missing_relative_libraries(
+    blend_file: str,
+    library_paths: Iterable[str],
+) -> tuple[str, ...]:
+    """Return repository-relative paths for missing ``//``-relative links.
+
+    Absolute paths are ignored, as are relative links that resolve outside the
+    Lore workspace or whose file is already present on disk.  Duplicates are
+    collapsed using Lore's path comparison rules.
+    """
+
+    root = models.find_repo_root(blend_file)
+    if root is None:
+        return ()
+    missing: list[str] = []
+    seen: set[str] = set()
+    for library_path in library_paths:
+        absolute = _resolve_relative_link(blend_file, str(library_path or ""))
+        if absolute is None or os.path.exists(absolute):
+            continue
+        relative = models.relative_to_root(absolute, root)
+        if not relative:
+            continue
+        key = models.path_key(relative)
+        if key in seen:
+            continue
+        seen.add(key)
+        missing.append(relative)
+    return tuple(missing)
+
+
+def view_rule_for_path(relative_path: str) -> str:
+    normalized = relative_path.replace("\\", "/").strip("/")
+    return f"!/{normalized}"
+
+
+def view_has_exclusions(text: str) -> bool:
+    """Whether a view filter contains at least one exclusion rule."""
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith("!"):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class ViewUpdate:
+    content: str
+    added_rules: tuple[str, ...]
+
+
+def updated_view_content(existing_text: str, relative_paths: Sequence[str]) -> ViewUpdate:
+    """Append missing re-inclusion rules to an existing view filter."""
+
+    existing_rules = {
+        line.strip().casefold()
+        for line in existing_text.splitlines()
+        if line.strip()
+    }
+    added: list[str] = []
+    for relative_path in relative_paths:
+        normalized = relative_path.replace("\\", "/").strip("/")
+        if not normalized:
+            continue
+        rule = view_rule_for_path(normalized)
+        key = rule.casefold()
+        if key in existing_rules:
+            continue
+        existing_rules.add(key)
+        added.append(rule)
+    if not added:
+        return ViewUpdate(content=existing_text, added_rules=())
+    body = existing_text
+    if body and not body.endswith("\n"):
+        body += "\n"
+    body += "\n".join(added) + "\n"
+    return ViewUpdate(content=body, added_rules=tuple(added))
+
+
+def paths_missing_on_disk(
+    repo_root: str | os.PathLike[str],
+    relative_paths: Sequence[str],
+) -> tuple[str, ...]:
+    root = os.fspath(repo_root)
+    missing: list[str] = []
+    for relative_path in relative_paths:
+        absolute = os.path.join(root, *relative_path.replace("\\", "/").split("/"))
+        if not os.path.exists(absolute):
+            missing.append(relative_path)
+    return tuple(missing)

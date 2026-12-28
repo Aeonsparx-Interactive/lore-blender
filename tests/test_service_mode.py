@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-ADDON_ROOT = PROJECT_ROOT / "lore_for_blender"
+ADDON_ROOT = PROJECT_ROOT / "src"
 sys.path.insert(0, str(ADDON_ROOT))
 
 from core import cli, models, workflows  # noqa: E402
