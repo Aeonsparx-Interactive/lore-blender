@@ -1,0 +1,313 @@
+"""Core tests against the installed Lore CLI.
+
+Each integration test creates a throw-away, offline Lore repository under
+``.tmp/`` and points Lore at a throw-away global configuration directory.  It
+never uses the user's repositories, credentials, service or configuration.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+import uuid
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ADDON_ROOT = PROJECT_ROOT / "lore_for_blender"
+sys.path.insert(0, str(ADDON_ROOT))
+
+from core import cli, models, workflows  # noqa: E402
+from core.errors import LoreError  # noqa: E402
+
+
+def _complete_event(status: int, message: str = "", code: int | None = None) -> dict:
+    return {
+        "tagName": "complete",
+        "data": {
+            "status": status,
+            "error": {
+                "errorCode": code if code is not None else status,
+                "message": message,
+                "traceLocations": [],
+            },
+        },
+    }
+
+
+class PureCoreTests(unittest.TestCase):
+    def test_parse_json_lines_ignores_noise_and_keeps_events(self):
+        text = "\n".join(
+            [
+                "not json",
+                json.dumps({"tagName": "log", "data": {"level": "info", "message": "hello"}}),
+                json.dumps({"tagName": "complete", "data": {"status": 0, "error": {}}}),
+                json.dumps({"error": "serialization failed"}),
+            ]
+        )
+        events, errors = cli.parse_json_lines(text)
+        self.assertEqual([event["tagName"] for event in events], ["log", "complete"])
+        self.assertEqual(len(errors), 2)
+
+    def test_flags_accept_both_booleans_and_integers(self):
+        event = {
+            "tagName": "repositoryStatusFile",
+            "data": {
+                "path": "scene.blend",
+                "action": "keep",
+                "type": "file",
+                "size": 12,
+                "flagStaged": True,
+                "flagDirty": 1,
+                "flagMerged": 0,
+                "flagConflict": False,
+                "flagConflictUnresolved": 0,
+            },
+        }
+        status = models.select_file_status([event], "scene.blend")
+        self.assertIsNotNone(status)
+        self.assertTrue(status.staged)
+        self.assertTrue(status.dirty)
+        self.assertEqual(status.label(), "Staged + newer edits")
+
+    def test_executable_resolution_is_authoritative(self):
+        missing = cli.resolve_executable(str(Path.cwd() / "no-such-lore-command-for-test.exe"))
+        self.assertFalse(missing.ok)
+        self.assertIsNone(missing.path)
+        self.assertEqual(missing.source, "preference")
+        self.assertIn("does not exist", missing.error)
+
+    def test_service_and_busy_errors_are_actionable(self):
+        result = cli.CommandResult(
+            argv=("lore",),
+            returncode=32,
+            stdout=json.dumps(_complete_event(32, "Lore service unavailable", 32)) + "\n",
+            stderr="",
+            events=(_complete_event(32, "Lore service unavailable", 32),),
+        )
+        with self.assertRaises(LoreError) as caught:
+            cli.raise_on_failure(result, "Testing")
+        self.assertIn("service is unavailable", caught.exception.summary)
+
+        busy = cli.CommandResult(
+            argv=("lore",),
+            returncode=55,
+            stdout=json.dumps(_complete_event(55, "another command uses it", 55)) + "\n",
+            stderr="",
+            events=(_complete_event(55, "another command uses it", 55),),
+        )
+        with self.assertRaises(LoreError) as caught_busy:
+            cli.raise_on_failure(busy, "Testing")
+        self.assertIn("Lore is busy", caught_busy.exception.summary)
+
+
+class LoreWorkflowIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.lore = shutil.which("lore")
+        if not self.lore:
+            self.skipTest("Lore CLI is not installed")
+
+        self._old_env = {
+            key: os.environ.get(key)
+            for key in ("LORE_GLOBAL_PATH", "LORE_USE_SERVICE")
+        }
+        self._test_root = PROJECT_ROOT / ".tmp" / "core-tests" / uuid.uuid4().hex
+        self._global = self._test_root / "lore-global"
+        self.repo = self._test_root / "repo"
+        self._global.mkdir(parents=True)
+        self.repo.mkdir(parents=True)
+        os.environ["LORE_GLOBAL_PATH"] = str(self._global)
+        os.environ["LORE_USE_SERVICE"] = "0"
+
+        result = subprocess.run(
+            [self.lore, "--offline", "repository", "create"],
+            cwd=self.repo,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode != 0:
+            self.fail(f"Could not create test repository: {result.stdout}\n{result.stderr}")
+
+        self.scene = self.repo / "scene.blend"
+        self.other = self.repo / "other.txt"
+        self.new_file = self.repo / "new.blend"
+        self.scene.write_text("main scene\n", encoding="utf-8")
+        self.other.write_text("other\n", encoding="utf-8")
+        self._stage(self.scene, self.other)
+        self._commit_cli("Initial import")
+
+    def tearDown(self):
+        shutil.rmtree(self._test_root, ignore_errors=True)
+        for key, value in self._old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _lore(self, *args: str):
+        result = cli.run_lore(self.lore, list(args), cwd=self.repo)
+        cli.raise_on_failure(result, "Test setup")
+        return result
+
+    def _stage(self, *paths: Path):
+        for path in paths:
+            self._lore("stage", "--", str(path))
+
+    def _commit_cli(self, message: str):
+        self._lore("commit", "--", message)
+
+    def _current_branch(self) -> str:
+        result = self._lore("branch", "list")
+        current = [branch.name for branch in models.parse_branches(result.events) if branch.is_current]
+        self.assertEqual(len(current), 1)
+        return current[0]
+
+    def _ensure_branch(self, name: str):
+        if self._current_branch() != name:
+            self._lore("branch", "switch", "--", name)
+
+    def test_status_commit_only_current_file_and_leave_other_dirty(self):
+        self.scene.write_text("main scene\nlocal edit\n", encoding="utf-8")
+        self.other.write_text("other\nlocal edit\n", encoding="utf-8")
+
+        bundle = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertEqual(bundle.snapshot.repo.branch_name, "main")
+        self.assertEqual(bundle.snapshot.repo.revision_number, 1)
+        self.assertIsNotNone(bundle.snapshot.file)
+        self.assertEqual(bundle.snapshot.file.label(), "Modified")
+        self.assertTrue(bundle.branches)
+        self.assertIsNone(bundle.branch_error)
+
+        outcome = workflows.commit_file(self.lore, str(self.scene), "Update scene")
+        self.assertEqual(outcome.revision_number, 2)
+        self.assertEqual(outcome.branch_name, "main")
+
+        clean = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertIsNone(clean.snapshot.file)
+        self._lore("status", "--scan", "--", str(self.other))
+        other_state = models.all_status_files(
+            self._lore("status").events
+        )
+        dirty_other = [item for item in other_state if item.path == "other.txt"]
+        self.assertEqual(len(dirty_other), 1)
+        self.assertTrue(dirty_other[0].dirty)
+        self.assertFalse(dirty_other[0].staged)
+
+    def test_commit_refuses_when_another_file_is_staged(self):
+        self.other.write_text("other\nstaged edit\n", encoding="utf-8")
+        self._stage(self.other)
+        self.scene.write_text("main scene\nmy edit\n", encoding="utf-8")
+
+        with self.assertRaises(LoreError) as caught:
+            workflows.commit_file(self.lore, str(self.scene), "Must not commit")
+        self.assertIn("Other files are already staged", caught.exception.summary)
+        self.assertIn("other.txt", caught.exception.detail)
+
+        self._lore("status", "--scan", "--", str(self.scene))
+        status = self._lore("status")
+        files = models.all_status_files(status.events)
+        other = next(item for item in files if item.path == "other.txt")
+        scene = next(item for item in files if item.path == "scene.blend")
+        self.assertTrue(other.staged)
+        self.assertFalse(scene.staged)
+        self.assertTrue(scene.dirty)
+
+    def test_commit_rejects_missing_changes(self):
+        with self.assertRaises(LoreError) as caught:
+            workflows.commit_file(self.lore, str(self.scene), "Nothing to do")
+        self.assertIn("No changes", caught.exception.summary)
+        self.assertEqual(
+            workflows.refresh_status(self.lore, str(self.scene)).snapshot.repo.revision_number,
+            1,
+        )
+
+    def test_commit_adds_new_file(self):
+        self.new_file.write_text("new scene\n", encoding="utf-8")
+        before = workflows.refresh_status(self.lore, str(self.new_file))
+        self.assertIsNotNone(before.snapshot.file)
+        self.assertTrue(before.snapshot.file.is_new)
+        self.assertEqual(before.snapshot.file.label(), "New (not in depot)")
+
+        outcome = workflows.commit_file(self.lore, str(self.new_file), "Add scene")
+        self.assertEqual(outcome.revision_number, 2)
+        after = workflows.refresh_status(self.lore, str(self.new_file))
+        self.assertIsNone(after.snapshot.file)
+
+    def test_discard_dirty_and_staged_file(self):
+        self.scene.write_text("main scene\nstaged edit\n", encoding="utf-8")
+        self._stage(self.scene)
+        staged = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertTrue(staged.snapshot.file.staged)
+        self.assertEqual(staged.snapshot.file.label(), "Staged + newer edits")
+
+        outcome = workflows.discard_file(self.lore, str(self.scene))
+        self.assertTrue(outcome.reset_ran)
+        self.assertTrue(outcome.was_staged)
+        self.assertEqual(self.scene.read_text(encoding="utf-8"), "main scene\n")
+        after = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertIsNone(after.snapshot.file)
+
+        self.scene.write_text("main scene\nunstaged edit\n", encoding="utf-8")
+        outcome = workflows.discard_file(self.lore, str(self.scene))
+        self.assertTrue(outcome.reset_ran)
+        self.assertFalse(outcome.was_staged)
+        self.assertEqual(self.scene.read_text(encoding="utf-8"), "main scene\n")
+
+    def test_discard_refuses_new_file_without_deleting_it(self):
+        self.new_file.write_text("new scene\n", encoding="utf-8")
+        with self.assertRaises(LoreError) as caught:
+            workflows.discard_file(self.lore, str(self.new_file))
+        self.assertIn("no committed version", caught.exception.summary)
+        self.assertTrue(self.new_file.exists())
+        self.assertEqual(self.new_file.read_text(encoding="utf-8"), "new scene\n")
+
+    def test_switch_branch_and_local_branch_listing(self):
+        self._lore("branch", "create", "--", "feature")
+        self._ensure_branch("feature")
+        self.scene.write_text("feature scene\n", encoding="utf-8")
+        self._stage(self.scene)
+        self._commit_cli("Feature version")
+        self._ensure_branch("main")
+
+        bundle = workflows.refresh_status(self.lore, str(self.scene))
+        self.assertEqual(bundle.snapshot.repo.branch_name, "main")
+        self.assertEqual(
+            {branch.name for branch in bundle.branches},
+            {"feature", "main"},
+        )
+
+        outcome = workflows.switch_branch(self.lore, str(self.scene), "feature")
+        self.assertEqual(outcome.branch_name, "feature")
+        self.assertEqual(self._current_branch(), "feature")
+        self.assertEqual(self.scene.read_text(encoding="utf-8"), "feature scene\n")
+
+        outcome = workflows.switch_branch(self.lore, str(self.scene), "main")
+        self.assertEqual(outcome.branch_name, "main")
+        self.assertEqual(self._current_branch(), "main")
+        self.assertEqual(self.scene.read_text(encoding="utf-8"), "main scene\n")
+
+    def test_switch_branch_is_blocked_by_current_file_changes(self):
+        self._lore("branch", "create", "--", "feature")
+        self._ensure_branch("main")
+        self.scene.write_text("main scene\ndirty\n", encoding="utf-8")
+
+        with self.assertRaises(LoreError) as caught:
+            workflows.switch_branch(self.lore, str(self.scene), "feature")
+        self.assertIn("local Lore changes", caught.exception.summary)
+        self.assertEqual(self._current_branch(), "main")
+
+    def test_commit_requires_a_message(self):
+        self.scene.write_text("main scene\nedit\n", encoding="utf-8")
+        with self.assertRaises(LoreError) as caught:
+            workflows.commit_file(self.lore, str(self.scene), "   ")
+        self.assertIn("commit message", caught.exception.summary)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "lore_for_blender"
+version = "0.1.0"
+name = "Lore for Blender"
+tagline = "Manage the current .blend with Epic Games Lore"
+maintainer = "Luqman"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+# The add-on reads the open file's path and operates on its Lore workspace by
+# invoking the user's installed Lore CLI.  No network requests are made
+# directly by the add-on.
+[permissions]
+files = "Run the installed Lore CLI in the current .blend's workspace"
