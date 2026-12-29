@@ -6,7 +6,7 @@ import os
 
 import bpy
 
-from . import actions, runtime
+from . import actions, blendiff_support, runtime
 from .ui_utils import shorten_middle, wrapped_lines
 
 
@@ -142,6 +142,7 @@ class LORE_PT_main(bpy.types.Panel):
 
         layout.separator()
         buttons_busy = busy
+        support = blendiff_support.get_support()
 
         refresh_row = layout.row()
         refresh_row.enabled = not buttons_busy
@@ -177,6 +178,13 @@ class LORE_PT_main(bpy.types.Panel):
             discard_avail = actions.Availability(False)
             sync_view_avail = actions.Availability(False)
 
+        diff_avail = actions.diff_availability(
+            bundle,
+            busy=buttons_busy,
+            blendiff_ready=support.ready,
+            blendiff_message=support.message,
+        )
+
         sync_view_row = layout.row()
         sync_view_row.enabled = sync_view_avail.allowed
         sync_view_row.operator("lore.sync_view", icon="LINKED")
@@ -192,6 +200,19 @@ class LORE_PT_main(bpy.types.Panel):
         discard_row = layout.row()
         discard_row.enabled = discard_avail.allowed
         discard_row.operator("lore.discard", icon="TRASH")
+
+        layout.separator()
+        diff_row = layout.row()
+        diff_row.enabled = diff_avail.allowed
+        diff_row.operator("lore.diff_revision", icon="TIME")
+
+        if (
+            not buttons_busy
+            and not diff_avail.allowed
+            and (not support.ready or bundle is not None)
+        ):
+            for line in wrapped_lines(diff_avail.reason, width=42, max_lines=3):
+                layout.label(text=line, icon="INFO")
 
         if bundle is not None and not busy:
             hints: list[str] = []

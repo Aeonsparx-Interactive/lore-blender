@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import bpy
 
+from . import blendiff_support
 from .core import cli, workflows
 from .core.errors import LoreError
 from .core.models import BranchEntry
@@ -291,6 +292,8 @@ def request_refresh() -> None:
         tag_redraw()
         return
 
+    include_revisions = blendiff_support.get_support().ready
+
     def on_success(bundle: RefreshBundle, *, task_generation: int = generation, expected: str = file_path) -> None:
         _on_status_success(task_generation, expected, bundle)
 
@@ -302,7 +305,11 @@ def request_refresh() -> None:
             key="status",
             generation=generation,
             label=workflows.STATUS_ACTION,
-            func=lambda executable=resolution.path, path=file_path: workflows.refresh_status(executable, path),
+            func=lambda executable=resolution.path, path=file_path, with_revisions=include_revisions: workflows.refresh_status(
+                executable,
+                path,
+                include_revisions=with_revisions,
+            ),
             on_success=on_success,
             on_error=on_error,
         )

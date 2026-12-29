@@ -66,6 +66,12 @@ Typical flow:
    `tests\ui_missing_file_smoke.py`. The dialogs script reads
    `LORE_BLENDER_DIALOG` as `branch`, `commit`, or `discard`.
 
+   Revision diffing additionally needs BlenDiff `>=0.9.0,<0.10.0` installed and
+   enabled in the isolated profile alongside the extension. Without it, **Diff
+   Revision** is disabled and the panel shows why; core tests still cover
+   revision history parsing and revision extraction. The diff smoke script is
+   `tests\ui_diff_smoke.py`.
+
 Always use an isolated test profile. Do not point these scripts at a real
 project repository.
 

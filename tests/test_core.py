@@ -21,6 +21,7 @@ ADDON_ROOT = PROJECT_ROOT / "src"
 sys.path.insert(0, str(ADDON_ROOT))
 
 from core import cli, models, views, workflows  # noqa: E402
+from core import blendiff as blendiff_core  # noqa: E402
 from core.errors import LoreError  # noqa: E402
 
 
@@ -163,6 +164,92 @@ class ViewHelperTests(unittest.TestCase):
             ["scenes/main.blend", "assets/missing.blend", "assets\\existing.blend"],
         )
         self.assertEqual(missing, ("assets/missing.blend",))
+
+
+class BlenDiffHelperTests(unittest.TestCase):
+    def setUp(self):
+        self._root = PROJECT_ROOT / ".tmp" / "blendiff-tests" / uuid.uuid4().hex
+        self.repo = self._root / "repo"
+        self.repo.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self._root, ignore_errors=True)
+
+    def test_version_constraint_accepts_only_supported_range(self):
+        self.assertTrue(blendiff_core.version_satisfies("0.9.0"))
+        self.assertTrue(blendiff_core.version_satisfies("0.9.7"))
+        self.assertTrue(blendiff_core.version_satisfies((0, 9, 0)))
+        self.assertTrue(blendiff_core.version_satisfies("v0.9.2"))
+        self.assertFalse(blendiff_core.version_satisfies("0.8.9"))
+        self.assertFalse(blendiff_core.version_satisfies("0.10.0"))
+        self.assertFalse(blendiff_core.version_satisfies("1.0.0"))
+        self.assertFalse(blendiff_core.version_satisfies("not a version"))
+        self.assertFalse(blendiff_core.version_satisfies(None))
+
+    def test_revision_cache_path_is_unique_beside_the_blend(self):
+        blend = self.repo / "shot.blend"
+        first = blendiff_core.revision_cache_path(str(blend), "ABCDEF123456", token="one")
+        second = blendiff_core.revision_cache_path(str(blend), "ABCDEF123456", token="two")
+        self.assertEqual(Path(first).parent, blend.parent)
+        self.assertTrue(first.endswith(".blendiffcache"))
+        self.assertIn("ABCDEF12", Path(first).name)
+        self.assertNotEqual(first, second)
+
+    def test_parse_file_history_pairs_metadata_events(self):
+        def history():
+            return {
+                "tagName": "fileHistory",
+                "data": {
+                    "path": "scene.blend",
+                    "revision": "a" * 64,
+                    "revisionNumber": 2,
+                    "action": "keep",
+                    "size": 10,
+                },
+            }
+
+        def metadata(key, value):
+            return {"tagName": "metadata", "data": {"key": key, "value": value}}
+
+        events = [
+            history(),
+            metadata("branch", {"tagName": "context", "data": "b"}),
+            metadata("timestamp", {"tagName": "numeric", "data": 1750000000000}),
+            metadata("message", {"tagName": "string", "data": "Second change"}),
+            {
+                "tagName": "fileHistory",
+                "data": {
+                    "path": "scene.blend",
+                    "revision": "b" * 64,
+                    "revisionNumber": 1,
+                    "action": "add",
+                    "size": 8,
+                },
+            },
+            metadata("timestamp", {"tagName": "numeric", "data": 1700000000000}),
+            metadata("message", {"tagName": "string", "data": "Initial"}),
+        ]
+        entries = models.parse_file_history(events)
+        self.assertEqual([entry.revision_number for entry in entries], [2, 1])
+        self.assertEqual(entries[0].message, "Second change")
+        self.assertEqual(entries[0].timestamp_ms, 1750000000000)
+        self.assertEqual(entries[0].short, "aaaaaaaa")
+        self.assertEqual(entries[1].message, "Initial")
+        self.assertEqual(entries[1].action, "add")
+        self.assertIn("Second change", entries[0].label())
+
+    def test_parse_file_history_skips_zero_revision(self):
+        events = [
+            {
+                "tagName": "fileHistory",
+                "data": {
+                    "revision": "0" * 64,
+                    "revisionNumber": 0,
+                    "action": "keep",
+                },
+            }
+        ]
+        self.assertEqual(models.parse_file_history(events), [])
 
 
 class LoreWorkflowIntegrationTests(unittest.TestCase):
@@ -368,6 +455,60 @@ class LoreWorkflowIntegrationTests(unittest.TestCase):
         with self.assertRaises(LoreError) as caught:
             workflows.commit_file(self.lore, str(self.scene), "   ")
         self.assertIn("commit message", caught.exception.summary)
+
+    def test_file_revisions_and_revision_extraction(self):
+        self.scene.write_text("main scene\nsecond\n", encoding="utf-8")
+        workflows.commit_file(self.lore, str(self.scene), "Second scene")
+
+        revisions = workflows.list_file_revisions(self.lore, str(self.scene))
+        self.assertEqual([entry.revision_number for entry in revisions], [2, 1])
+        self.assertEqual(revisions[0].message, "Second scene")
+        self.assertEqual(revisions[1].message, "Initial import")
+        self.assertTrue(revisions[0].revision)
+        self.assertNotEqual(revisions[0].revision, revisions[1].revision)
+
+        limited = workflows.list_file_revisions(self.lore, str(self.scene), limit=1)
+        self.assertEqual([entry.revision_number for entry in limited], [2])
+
+        bundle = workflows.refresh_status(
+            self.lore,
+            str(self.scene),
+            include_revisions=True,
+        )
+        self.assertEqual([entry.revision_number for entry in bundle.revisions], [2, 1])
+        self.assertIsNone(bundle.revision_error)
+
+        output = self._test_root / "revision.blendiffcache"
+        workflows.write_revision_file(
+            self.lore,
+            str(self.scene),
+            revisions[1].revision,
+            str(output),
+        )
+        self.assertEqual(output.read_text(encoding="utf-8"), "main scene\n")
+
+        with self.assertRaises(LoreError) as caught:
+            workflows.write_revision_file(
+                self.lore,
+                str(self.scene),
+                revisions[1].revision,
+                str(output),
+            )
+        self.assertIn("already exists", caught.exception.summary)
+
+    def test_file_history_for_untracked_file_is_empty(self):
+        self.new_file.write_text("new\n", encoding="utf-8")
+        self.assertEqual(
+            workflows.list_file_revisions(self.lore, str(self.new_file)),
+            (),
+        )
+        bundle = workflows.refresh_status(
+            self.lore,
+            str(self.new_file),
+            include_revisions=True,
+        )
+        self.assertEqual(bundle.revisions, ())
+        self.assertIsNone(bundle.revision_error)
 
     def test_sync_view_requires_existing_view_filter(self):
         with self.assertRaises(LoreError) as caught:

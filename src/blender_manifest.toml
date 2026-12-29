@@ -13,7 +13,8 @@ license = [
 ]
 
 # The add-on reads the open file's path and operates on its Lore workspace by
-# invoking the user's installed Lore CLI.  No network requests are made
-# directly by the add-on.
+# invoking the user's installed Lore CLI.  It can also cache a revision file
+# beside the working copy for BlenDiff comparison and write HTML diff reports
+# outside the repository.  No network requests are made directly by the add-on.
 [permissions]
-files = "Run the installed Lore CLI in the current .blend's workspace"
+files = "Run the installed Lore CLI and write local diff files"

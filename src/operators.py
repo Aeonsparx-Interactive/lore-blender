@@ -8,13 +8,14 @@ import threading
 from typing import Any, Callable
 
 import bpy
-from bpy.props import EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, StringProperty
 
-from . import actions, runtime
-from .core import models, views, workflows
+from . import actions, blendiff_support, runtime
+from .core import blendiff as blendiff_core, models, views, workflows
 from .ui_utils import shorten_middle, wrapped_lines
 
 _NO_BRANCH = "__lore_no_branch__"
+_NO_REVISION = "__lore_no_revision__"
 _MODAL_EVENT_INTERVAL = 0.1
 
 
@@ -53,6 +54,21 @@ def _missing_library_paths() -> tuple[str, ...]:
         if filepath:
             library_paths.append(filepath)
     return views.missing_relative_libraries(file_path, library_paths)
+
+
+def _has_relative_libraries() -> bool:
+    """Whether the current .blend links any library with a ``//`` path."""
+
+    try:
+        libraries = list(bpy.data.libraries)
+    except (AttributeError, RuntimeError):
+        return False
+    for library in libraries:
+        if getattr(library, "packed_file", None) is not None:
+            continue
+        if str(getattr(library, "filepath", "") or "").startswith("//"):
+            return True
+    return False
 
 
 def _draw_warning(layout, lines: list[str], *, icon: str = "ERROR") -> None:
@@ -390,6 +406,9 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
         runtime.clear_notice()
 
         if bpy.data.is_dirty:
+            # Save & Commit is the only place the add-on stamps BlenDiff
+            # object identities.  Diffing itself stays read-only.
+            blendiff_support.stamp_scene_identities()
             try:
                 result = bpy.ops.wm.save_mainfile()
             except RuntimeError as exc:
@@ -890,6 +909,229 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _revision_options(self, context):
+    bundle = runtime.current_bundle()
+    revisions = bundle.revisions if bundle is not None else ()
+    items = [
+        (
+            str(revision.revision_number),
+            revision.label(),
+            revision.message or revision.action or "Lore revision",
+        )
+        for revision in revisions
+    ]
+    if not items:
+        items.append(
+            (
+                _NO_REVISION,
+                "No committed revisions",
+                "No revision history for this file",
+            )
+        )
+    return items
+
+
+class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
+    bl_idname = "lore.diff_revision"
+    bl_label = "Diff Revision"
+    bl_description = (
+        "Compare a Lore revision of the current .blend with the current scene using "
+        "BlenDiff"
+    )
+    bl_options = {"REGISTER"}
+
+    revision: EnumProperty(
+        name="Revision",
+        description="Lore revision to compare with the current scene",
+        items=_revision_options,
+    )
+    open_report: BoolProperty(
+        name="Open HTML Report",
+        description=(
+            "Open the generated BlenDiff HTML report in the default browser when "
+            "the diff finishes"
+        ),
+        default=True,
+    )
+
+    _lore_open_report: bool = False
+
+    def _selected_revision(self):
+        bundle = runtime.current_bundle()
+        if bundle is None:
+            return None
+        for revision in bundle.revisions:
+            if str(revision.revision_number) == self.revision:
+                return revision
+        return None
+
+    def _availability(self):
+        support = blendiff_support.get_support()
+        return actions.diff_availability(
+            runtime.current_bundle(),
+            busy=runtime.has_work(),
+            blendiff_ready=support.ready,
+            blendiff_message=support.message,
+        )
+
+    def invoke(self, context, event):
+        if not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            return {"CANCELLED"}
+        if _resolution_or_report(self, context) is None:
+            return {"CANCELLED"}
+
+        availability = self._availability()
+        if not availability.allowed:
+            self.report({"ERROR"}, availability.reason)
+            return {"CANCELLED"}
+
+        bundle = runtime.current_bundle()
+        revisions = bundle.revisions if bundle is not None else ()
+        if not revisions:
+            self.report({"ERROR"}, "This .blend has no committed Lore revisions to diff.")
+            return {"CANCELLED"}
+        if not any(str(item.revision_number) == self.revision for item in revisions):
+            self.revision = str(revisions[0].revision_number)
+
+        return context.window_manager.invoke_props_dialog(
+            self,
+            width=500,
+            title="Diff Revision",
+            confirm_text="Diff",
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(
+            text=shorten_middle(os.path.basename(bpy.data.filepath), 54),
+            icon="FILE_BLEND",
+        )
+        layout.prop(self, "revision")
+        entry = self._selected_revision()
+        if entry is not None:
+            detail = entry.message or entry.action or "Lore revision"
+            layout.label(text=shorten_middle(detail, 58), icon="INFO")
+        layout.prop(self, "open_report")
+        layout.separator()
+
+        support = blendiff_support.get_support()
+        lines = [
+            "The selected revision is compared with the current Blender scene, "
+            "including unsaved changes.",
+        ]
+        if support.version:
+            lines.append(
+                f"BlenDiff {support.version} writes an HTML report outside the Lore "
+                "working tree."
+            )
+        if _has_relative_libraries():
+            lines.append(
+                "Relative linked libraries are loaded from the current working copy, "
+                "not from the selected revision."
+            )
+        for index, text in enumerate(wrapped_lines("\n".join(lines), width=58, max_lines=7)):
+            layout.label(text=text, icon="INFO" if index == 0 else "NONE")
+
+    def execute(self, context):
+        if not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            return {"CANCELLED"}
+        executable = _resolution_or_report(self, context)
+        if executable is None:
+            return {"CANCELLED"}
+
+        support = blendiff_support.get_support()
+        availability = actions.diff_availability(
+            runtime.current_bundle(),
+            busy=runtime.has_work(),
+            blendiff_ready=support.ready,
+            blendiff_message=support.message,
+        )
+        if not availability.allowed:
+            self.report({"ERROR"}, availability.reason)
+            return {"CANCELLED"}
+
+        revision = self._selected_revision()
+        if revision is None:
+            self.report({"ERROR"}, "Choose a Lore revision to diff.")
+            return {"CANCELLED"}
+
+        file_path = bpy.data.filepath
+        try:
+            current_snapshot = blendiff_support.capture_current_scene()
+            functions = blendiff_support.get_diff_functions(support)
+        except Exception as exc:  # noqa: BLE001 - BlenDiff failure before the job
+            summary, detail = runtime.error_summary(exc)
+            runtime.set_notice(summary, detail, is_error=True)
+            self.report({"ERROR"}, summary)
+            return {"CANCELLED"}
+
+        if runtime.mutation_active() or not runtime.begin_mutation("Diffing a revision"):
+            self.report(
+                {"ERROR"},
+                runtime.mutation_block_reason() or "Another Lore operation is in progress.",
+            )
+            return {"CANCELLED"}
+        runtime.clear_notice()
+
+        cache_path = blendiff_core.revision_cache_path(file_path, revision.revision)
+        report_path = blendiff_support.build_report_path(file_path, revision)
+        blender_binary = bpy.app.binary_path
+        package_dir = support.package_dir
+        self._lore_open_report = bool(self.open_report)
+
+        def job():
+            return blendiff_support.diff_against_revision(
+                executable=executable,
+                blend_file=file_path,
+                revision=revision,
+                cache_path=cache_path,
+                report_path=report_path,
+                blender_binary=blender_binary,
+                package_dir=package_dir,
+                current_snapshot=current_snapshot,
+                functions=functions,
+            )
+
+        return self._start_modal_job(
+            context,
+            f"Diffing revision #{revision.revision_number}",
+            job,
+        )
+
+    def _handle_modal_success(self, context, outcome):
+        self._remove_modal_timer()
+        runtime.end_mutation()
+
+        if outcome.has_changes:
+            summary = (
+                f"Diff revision #{outcome.revision_number} ({outcome.revision_short}) "
+                f"vs current scene: {outcome.summary}"
+            )
+        else:
+            summary = (
+                f"Revision #{outcome.revision_number} ({outcome.revision_short}) "
+                "matches the current scene."
+            )
+        detail_lines = [f"HTML report: {outcome.report_path}"]
+        if outcome.warnings:
+            detail_lines.append(
+                "Blender reported missing linked data while reading the revision."
+            )
+        if self._lore_open_report:
+            try:
+                result = bpy.ops.wm.path_open(filepath=outcome.report_path)
+                if "FINISHED" not in result:
+                    detail_lines.append("The HTML report could not be opened automatically.")
+            except Exception as exc:  # noqa: BLE001 - opening the browser is optional
+                detail_lines.append(f"The HTML report could not be opened: {exc}")
+
+        runtime.set_notice(summary, "\n".join(detail_lines))
+        runtime.request_refresh()
+        return {"FINISHED"}
+
+
 classes = (
     LORE_OT_refresh,
     LORE_OT_open_preferences,
@@ -899,4 +1141,5 @@ classes = (
     LORE_OT_switch_branch,
     LORE_OT_discard,
     LORE_OT_sync_view,
+    LORE_OT_diff_revision,
 )

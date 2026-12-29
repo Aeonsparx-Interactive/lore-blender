@@ -14,7 +14,7 @@ from typing import Any, Sequence
 
 from . import cli, models, views
 from .errors import LoreError
-from .models import BranchEntry, FileStatus, RepoInfo, RepositorySnapshot
+from .models import BranchEntry, FileStatus, RepoInfo, RepositorySnapshot, RevisionEntry
 
 STATUS_ACTION = "Reading Lore status"
 STAGE_ACTION = "Staging the current file"
@@ -22,6 +22,12 @@ COMMIT_ACTION = "Committing the current file"
 SWITCH_ACTION = "Switching branches"
 DISCARD_ACTION = "Restoring the file from Lore"
 VIEW_ACTION = "Synchronizing the Lore view"
+HISTORY_ACTION = "Reading the file's revisions"
+EXTRACT_ACTION = "Reading the selected revision"
+
+#: How many file revisions the picker offers.  Enough to cover recent work
+#: without making the dropdown unwieldy.
+REVISION_HISTORY_LIMIT = 30
 
 
 @dataclass(frozen=True)
@@ -29,6 +35,8 @@ class RefreshBundle:
     snapshot: RepositorySnapshot
     branches: tuple[BranchEntry, ...]
     branch_error: str | None = None
+    revisions: tuple[RevisionEntry, ...] = ()
+    revision_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,12 +129,19 @@ def _run_full_status(executable: str, blend_file: str) -> tuple[RepoInfo, list[d
     return models.parse_repository(result.events), list(result.events)
 
 
-def refresh_status(executable: str, blend_file: str) -> RefreshBundle:
+def refresh_status(
+    executable: str,
+    blend_file: str,
+    *,
+    include_revisions: bool = False,
+) -> RefreshBundle:
     """Query local status for the file and the local branch list.
 
     ``status --scan`` persists Lore's dirty flags for this one file, which is
     what lets Blender-side edits show up in the UI.  It does not stage or
-    modify the file's content.
+    modify the file's content.  ``include_revisions`` also lists the file's
+    recent revisions for the diff picker; callers only ask for that when
+    BlenDiff is available.
     """
 
     cwd = _working_directory(blend_file)
@@ -152,11 +167,100 @@ def refresh_status(executable: str, blend_file: str) -> RefreshBundle:
     except LoreError as exc:
         branch_error = exc.user_message()
 
+    revisions: tuple[RevisionEntry, ...] = ()
+    revision_error: str | None = None
+    if include_revisions:
+        try:
+            revisions = list_file_revisions(executable, blend_file)
+        except LoreError as exc:
+            revision_error = exc.user_message()
+
     return RefreshBundle(
         snapshot=snapshot,
         branches=branches,
         branch_error=branch_error,
+        revisions=revisions,
+        revision_error=revision_error,
     )
+
+
+def list_file_revisions(
+    executable: str,
+    blend_file: str,
+    *,
+    limit: int = REVISION_HISTORY_LIMIT,
+) -> tuple[RevisionEntry, ...]:
+    """List recent Lore revisions for the current ``.blend``.
+
+    A file that has never been committed has no history; Lore reports that as
+    a "file not found" error, which is presented as an empty list instead.
+    """
+
+    if limit <= 0:
+        return ()
+    cwd = _working_directory(blend_file)
+    result = cli.run_lore(
+        executable,
+        ["file", "history", "--", blend_file, str(limit)],
+        cwd=cwd,
+        local=True,
+    )
+    if not result.successful:
+        message = result.first_error_message().lower()
+        if result.error_code() == 82 or "file not found" in message:
+            return ()
+        cli.raise_on_failure(result, HISTORY_ACTION)
+    # Lore treats LENGTH as a hop count and may include one extra revision;
+    # cap the list so the picker shows at most ``limit`` entries.
+    return tuple(models.parse_file_history(result.events))[:limit]
+
+
+def write_revision_file(
+    executable: str,
+    blend_file: str,
+    revision: str,
+    output_path: str,
+) -> None:
+    """Write ``revision``'s copy of the current ``.blend`` to ``output_path``.
+
+    The destination must be a fresh path: Lore refuses to overwrite existing
+    files.  It is expected to sit beside the working copy so Blender can
+    resolve the file's relative library links.
+    """
+
+    revision = (revision or "").strip()
+    if not revision:
+        raise LoreError("Choose a Lore revision to diff.")
+    _require_relative_path(blend_file)
+    cwd = _working_directory(blend_file)
+    blend_path = os.path.abspath(blend_file)
+    output_path = os.path.abspath(output_path)
+    if os.path.exists(output_path):
+        raise LoreError(
+            "The temporary revision file already exists.",
+            output_path,
+        )
+
+    result = cli.run_lore(
+        executable,
+        [
+            "file",
+            "write",
+            "--revision",
+            revision,
+            "--path",
+            blend_path,
+            "--output",
+            output_path,
+        ],
+        cwd=cwd,
+    )
+    cli.raise_on_failure(result, EXTRACT_ACTION)
+    if not os.path.isfile(output_path):
+        raise LoreError(
+            "Lore did not write the selected revision.",
+            output_path,
+        )
 
 
 def _ensure_not_pending_merge(repo: RepoInfo, action: str) -> None:

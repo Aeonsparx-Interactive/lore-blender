@@ -105,6 +105,31 @@ def discard_availability(
     return _blocked("No local changes to discard for this file.")
 
 
+def diff_availability(
+    bundle: RefreshBundle | None,
+    *,
+    busy: bool,
+    blendiff_ready: bool,
+    blendiff_message: str = "",
+) -> Availability:
+    """Whether the revision diff picker can run."""
+
+    if not blendiff_ready:
+        return _blocked(
+            blendiff_message
+            or "Revision diffing requires a supported BlenDiff add-on."
+        )
+    if busy:
+        return _blocked("A Lore operation is in progress.")
+    if bundle is None:
+        return _blocked("Lore status is not available yet.")
+    if bundle.revision_error:
+        return _blocked(bundle.revision_error)
+    if not bundle.revisions:
+        return _blocked("This .blend has no committed Lore revisions to diff.")
+    return Availability(True)
+
+
 def sync_view_availability(
     bundle: RefreshBundle | None,
     *,

@@ -153,6 +153,29 @@ class BranchEntry:
 
 
 @dataclass(frozen=True)
+class RevisionEntry:
+    """One revision from ``lore file history``."""
+
+    revision: str
+    revision_number: int
+    message: str = ""
+    action: str = ""
+    timestamp_ms: int = 0
+    size: int = 0
+
+    @property
+    def short(self) -> str:
+        return self.revision[:8] if self.revision else ""
+
+    def label(self) -> str:
+        message = self.message.strip() or self.action or "(no message)"
+        text = f"#{self.revision_number}  {self.short}  {message}"
+        if len(text) > 64:
+            text = text[:61].rstrip() + "..."
+        return text
+
+
+@dataclass(frozen=True)
 class RepositorySnapshot:
     repo: RepoInfo
     file: FileStatus | None
@@ -264,6 +287,60 @@ def parse_branches(events: Iterable[dict[str, Any]]) -> list[BranchEntry]:
             )
         )
     return branches
+
+
+def _metadata_value(event: dict[str, Any]) -> Any:
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return None
+    value = data.get("value")
+    if isinstance(value, dict):
+        return value.get("data")
+    return value
+
+
+def parse_file_history(events: Iterable[dict[str, Any]]) -> list[RevisionEntry]:
+    """Parse ``lore file history`` events into revision entries.
+
+    Each ``fileHistory`` event is followed by ``metadata`` events carrying the
+    commit message and timestamp, so the parser pairs them in stream order.
+    """
+
+    collected: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for event in events:
+        tag = event.get("tagName")
+        if tag == "fileHistory":
+            data = event.get("data")
+            if not isinstance(data, dict):
+                current = None
+                continue
+            current = {
+                "revision": _text(data.get("revision")),
+                "revision_number": _int(data.get("revisionNumber")),
+                "message": "",
+                "action": _text(data.get("action")),
+                "timestamp_ms": 0,
+                "size": _int(data.get("size")),
+            }
+            collected.append(current)
+        elif tag == "metadata" and current is not None:
+            data = event.get("data")
+            if not isinstance(data, dict):
+                continue
+            key = _text(data.get("key"))
+            value = _metadata_value(event)
+            if key == "message":
+                current["message"] = _text(value)
+            elif key == "timestamp":
+                current["timestamp_ms"] = _int(value)
+
+    revisions: list[RevisionEntry] = []
+    for item in collected:
+        if not item["revision"] or item["revision_number"] <= 0:
+            continue
+        revisions.append(RevisionEntry(**item))
+    return revisions
 
 
 def find_repo_root(file_path: str) -> Path | None:

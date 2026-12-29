@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- **Diff Revision** action: compare a selected Lore revision of the current
+  `.blend` with the current Blender scene (including unsaved changes) using
+  the optional BlenDiff add-on, and write its HTML report outside the Lore
+  working tree.
+- **Diff Revision** is disabled when BlenDiff is not installed or does not
+  satisfy the supported version range `>=0.9.0,<0.10.0`.
+- **Save & Commit** stamps persistent BlenDiff object identities into the
+  saved `.blend` when a supported BlenDiff is available; diffing itself never
+  stamps or modifies the file.
+- Revision history for the current `.blend` is loaded with the Lore status
+  refresh when BlenDiff is available.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added

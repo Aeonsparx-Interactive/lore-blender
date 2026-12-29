@@ -22,6 +22,14 @@ untracked files.
   repository-relative paths of missing `//` library links to the workspace's
   view filter, run `lore sync --view`, and reload the `.blend`. Absolute
   library paths are ignored.
+- Diff a selected Lore revision against the current scene using the optional
+  [BlenDiff](https://extensions.blender.org/add-ons/blendiff/) add-on. The
+  diff/revision picker is disabled unless a supported BlenDiff version is
+  installed and enabled (see Requirements).
+- Save & Commit stamps persistent BlenDiff object identities into the saved
+  `.blend` when a supported BlenDiff is available, so later BlenDiff snapshots
+  can follow renamed objects. Diffing itself never stamps or modifies the
+  `.blend`.
 - Detect the Lore executable on `PATH`, or from a user-selected path in the
   add-on preferences.
 
@@ -30,6 +38,11 @@ untracked files.
 - Blender 4.2 or newer.
 - The Lore CLI is installed. Development and automated verification used
   `lore 0.16.0+3224`.
+- Optional, for **Diff Revision**: the BlenDiff add-on version
+  `>=0.9.0,<0.10.0`, installed and enabled from Blender's Extensions
+  preferences. The add-on does not bundle, install, or upgrade BlenDiff; when
+  it is missing or outside this version range, revision diff controls are
+  disabled.
 
 The add-on does not bundle, download, or upgrade Lore.
 
@@ -83,10 +96,33 @@ The panel shows:
 - a separate "Blender has unsaved changes" indicator, since Lore only knows
   what is on disk;
 - controls for **Refresh Status**, **Sync View for Missing Libraries**,
-  **Change Branch**, **Save & Commit**, and **Discard Local Changes**.
+  **Change Branch**, **Save & Commit**, **Discard Local Changes**, and
+  **Diff Revision**.
 
 New sessions load status automatically on startup, file load, and file save.
 Use **Refresh Status** after another tool changes the repository.
+
+### Diff a revision
+
+With a supported BlenDiff add-on enabled, **Diff Revision** opens a revision
+picker for the current `.blend`. The selected Lore revision is extracted to a
+temporary `.blendiffcache` file beside the working copy (so relative `//`
+libraries resolve), read in a background Blender process, and compared with
+the current Blender scene, including unsaved changes. BlenDiff writes the
+resulting HTML report outside the Lore working tree; the add-on opens it in
+the default browser unless **Open HTML Report** is cleared.
+
+- Add `*.blendiffcache` to the repository's `.loreignore` (or the local
+  `.lore/ignore`) so an interrupted diff never leaves an untracked file in
+  Lore status.
+- The temporary revision file is deleted after the diff.
+- Relative linked libraries are loaded from the current working copy, not
+  from the selected revision.
+- Historical revisions committed before BlenDiff identities were stamped have
+  no `_blendiff_id` properties, so BlenDiff matches their objects by exact
+  name; renames across those revisions appear as a removal plus an addition.
+  Revisions committed with **Save & Commit** while a supported BlenDiff is
+  enabled carry the stamped identities.
 
 ## License
 
