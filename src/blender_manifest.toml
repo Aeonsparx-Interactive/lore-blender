@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "lore_for_blender"
-version = "0.1.0"
+version = "0.2.0"
 name = "Lore for Blender"
 tagline = "Manage the current .blend with Epic Games Lore"
 maintainer = "Luqman"
