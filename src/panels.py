@@ -152,6 +152,10 @@ class LORE_PT_main(bpy.types.Panel):
             else:
                 row = layout.row()
                 row.label(text=f"{busy_label}...", icon="INFO")
+            if runtime.can_cancel_mutation():
+                cancel_row = layout.row()
+                cancel_row.alert = True
+                cancel_row.operator("lore.cancel_mutation", icon="CANCEL")
 
         notice = runtime.current_notice()
         if notice is not None:

@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 import uuid
@@ -23,7 +24,7 @@ sys.path.insert(0, str(ADDON_ROOT))
 
 from core import cli, models, views, workflows  # noqa: E402
 from core import blendiff as blendiff_core  # noqa: E402
-from core.errors import LoreError  # noqa: E402
+from core.errors import LoreError, OperationCancelled  # noqa: E402
 
 
 def _complete_event(status: int, message: str = "", code: int | None = None) -> dict:
@@ -161,6 +162,45 @@ class PureCoreTests(unittest.TestCase):
         self.assertEqual([event["tagName"] for event in result.events], ["one", "two"])
         self.assertTrue(result.successful)
 
+    def test_streaming_run_lore_can_be_cancelled(self):
+        script = (
+            "import time\n"
+            "print('{\"tagName\": \"one\", \"data\": {}}', flush=True)\n"
+            "time.sleep(10)\n"
+        )
+        cancel_event = threading.Event()
+        timer = threading.Timer(0.3, cancel_event.set)
+        timer.start()
+        start = time.monotonic()
+        try:
+            result = cli._run_lore_streaming(
+                [sys.executable, "-c", script],
+                cwd=PROJECT_ROOT,
+                env=None,
+                timeout=30.0,
+                on_event=lambda event: None,
+                cancel_event=cancel_event,
+            )
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - start
+        self.assertTrue(result.cancelled)
+        self.assertFalse(result.successful)
+        self.assertLess(elapsed, 5.0)
+        with self.assertRaises(OperationCancelled) as caught:
+            cli.raise_on_failure(result, "Testing")
+        self.assertIn("cancelled", caught.exception.summary)
+
+    def test_cancelled_result_is_unsuccessful(self):
+        result = cli.CommandResult(
+            argv=("lore",),
+            returncode=0,
+            stdout="",
+            stderr="",
+            cancelled=True,
+        )
+        self.assertFalse(result.successful)
+
 
 class ViewHelperTests(unittest.TestCase):
     def setUp(self):
@@ -221,6 +261,39 @@ class ViewHelperTests(unittest.TestCase):
             ["scenes/main.blend", "assets/missing.blend", "assets\\existing.blend"],
         )
         self.assertEqual(missing, ("assets/missing.blend",))
+
+    def test_missing_relative_files_filters_absolute_and_existing(self):
+        missing = views.missing_relative_files(
+            str(self.blend),
+            [
+                "//../assets/missing.png",
+                "//..\\assets\\missing.png",
+                "//../assets/existing.blend",
+                "C:\\textures\\absolute.png",
+                "/textures/absolute.png",
+                "//../../outside.png",
+            ],
+        )
+        self.assertEqual(missing, ("assets/missing.png",))
+
+    def test_updated_view_content_adds_directory_rules(self):
+        update = views.updated_view_content(
+            "/*\n!/scenes/\n",
+            ["scenes/texture.png"],
+            directory_paths=["assets", "assets", "assets/"],
+        )
+        self.assertEqual(update.added_rules, ("!/scenes/texture.png", "!/assets/"))
+        self.assertEqual(
+            update.content,
+            "/*\n!/scenes/\n!/scenes/texture.png\n!/assets/\n",
+        )
+        again = views.updated_view_content(
+            update.content,
+            [],
+            directory_paths=["assets"],
+        )
+        self.assertEqual(again.added_rules, ())
+        self.assertEqual(again.content, update.content)
 
 
 class BlenDiffHelperTests(unittest.TestCase):
@@ -625,6 +698,117 @@ class LoreWorkflowIntegrationTests(unittest.TestCase):
         with self.assertRaises(LoreError) as caught:
             workflows.sync_view_for_libraries(self.lore, str(self.scene), ())
         self.assertIn("No missing linked libraries", caught.exception.summary)
+
+    def test_sync_view_includes_linked_library_folder(self):
+        libs = self.repo / "libs"
+        nested_dir = libs / "nested"
+        textures = libs / "textures"
+        nested_dir.mkdir(parents=True)
+        textures.mkdir(parents=True)
+        lib_a = libs / "a.blend"
+        lib_b = nested_dir / "b.blend"
+        tex_a = libs / "a.png"
+        tex_b = textures / "b.png"
+        for path, content in (
+            (lib_a, "library a\n"),
+            (lib_b, "library b\n"),
+            (tex_a, "texture a\n"),
+            (tex_b, "texture b\n"),
+        ):
+            path.write_text(content, encoding="utf-8")
+        self._stage(lib_a, lib_b, tex_a, tex_b)
+        self._commit_cli("Add library folder")
+
+        view_file = self._test_root / "initial.view"
+        view_file.write_text("/*\n!/scene.blend\n", encoding="utf-8")
+        self._lore("sync", "--view", str(view_file))
+        self.assertTrue(self.scene.is_file())
+        self.assertFalse(lib_a.exists())
+        self.assertFalse(lib_b.exists())
+        self.assertFalse(tex_a.exists())
+        self.assertFalse(tex_b.exists())
+
+        progress_values: list[float] = []
+        outcome = workflows.sync_view_for_libraries(
+            self.lore,
+            str(self.scene),
+            ("libs/a.blend",),
+            on_progress=progress_values.append,
+            linked_libraries=("//libs/a.blend",),
+        )
+        self.assertEqual(outcome.added_rules, ("!/libs/",))
+        self.assertEqual(outcome.synced_paths, ("libs/a.blend",))
+        self.assertEqual(outcome.synced_directories, ("libs",))
+        self.assertEqual(outcome.revision_number, 2)
+        self.assertTrue(lib_a.is_file())
+        self.assertTrue(lib_b.is_file())
+        self.assertTrue(tex_a.is_file())
+        self.assertTrue(tex_b.is_file())
+        self.assertTrue(progress_values)
+        self.assertEqual(progress_values, sorted(progress_values))
+        self.assertAlmostEqual(progress_values[-1], 1.0)
+        view_text = (self.repo / ".lore" / "view").read_text(encoding="utf-8")
+        self.assertIn("!/libs/", view_text)
+        leftovers = [
+            path
+            for path in (self.repo / ".lore").iterdir()
+            if path.name.startswith("lore-blender-view-")
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_sync_view_adds_folder_for_present_library(self):
+        libs = self.repo / "libs"
+        libs.mkdir()
+        lib_a = libs / "a.blend"
+        tex_a = libs / "a.png"
+        lib_a.write_text("library a\n", encoding="utf-8")
+        tex_a.write_text("texture a\n", encoding="utf-8")
+        self._stage(lib_a, tex_a)
+        self._commit_cli("Add library and texture")
+
+        view_file = self._test_root / "present.view"
+        view_file.write_text("/*\n!/scene.blend\n!/libs/a.blend\n", encoding="utf-8")
+        self._lore("sync", "--view", str(view_file))
+        self.assertTrue(lib_a.is_file())
+        self.assertFalse(tex_a.exists())
+
+        progress_values: list[float] = []
+        outcome = workflows.sync_view_for_libraries(
+            self.lore,
+            str(self.scene),
+            (),
+            on_progress=progress_values.append,
+            linked_libraries=("//libs/a.blend",),
+        )
+        self.assertEqual(outcome.added_rules, ("!/libs/",))
+        self.assertEqual(outcome.synced_paths, ())
+        self.assertEqual(outcome.synced_directories, ("libs",))
+        self.assertTrue(tex_a.is_file())
+        self.assertTrue(progress_values)
+        self.assertEqual(progress_values, sorted(progress_values))
+        self.assertAlmostEqual(progress_values[-1], 1.0)
+
+    def test_sync_view_root_library_falls_back_to_file_rule(self):
+        lib_top = self.repo / "top.blend"
+        lib_top.write_text("top library\n", encoding="utf-8")
+        self._stage(lib_top)
+        self._commit_cli("Add root library")
+
+        view_file = self._test_root / "root.view"
+        view_file.write_text("/*\n!/scene.blend\n", encoding="utf-8")
+        self._lore("sync", "--view", str(view_file))
+        self.assertFalse(lib_top.exists())
+
+        outcome = workflows.sync_view_for_libraries(
+            self.lore,
+            str(self.scene),
+            ("top.blend",),
+            linked_libraries=("//top.blend",),
+        )
+        self.assertEqual(outcome.added_rules, ("!/top.blend",))
+        self.assertEqual(outcome.synced_paths, ("top.blend",))
+        self.assertEqual(outcome.synced_directories, ())
+        self.assertTrue(lib_top.is_file())
 
 
 if __name__ == "__main__":

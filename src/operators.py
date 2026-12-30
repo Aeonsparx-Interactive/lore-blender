@@ -12,6 +12,7 @@ from bpy.props import BoolProperty, EnumProperty, StringProperty
 
 from . import actions, blendiff_support, runtime
 from .core import blendiff as blendiff_core, models, views, workflows
+from .core.errors import OperationCancelled
 from .core.i18n import iface_
 from .ui_utils import draw_wrapped_label, shorten_middle_ui
 
@@ -20,6 +21,47 @@ _NO_REVISION = "__lore_no_revision__"
 _MODAL_EVENT_INTERVAL = 0.1
 _DIALOG_WIDTH = 460
 _DIFF_DIALOG_WIDTH = 500
+_PENDING_INFO_LINES: list[str] = []
+
+
+def _emit_info_lines(lines) -> None:
+    """Queue lines for Blender's Info log after the current operator ends.
+
+    Modal operators that reload the current file are cancelled by the load
+    before their reports reach the Info editor, so emit the lines from a
+    persistent timer and a tiny reporting operator instead of ``self.report``.
+    """
+
+    for entry in lines:
+        for line in str(entry).splitlines():
+            if line:
+                _PENDING_INFO_LINES.append(line)
+    if not _PENDING_INFO_LINES:
+        return
+    try:
+        if not bpy.app.timers.is_registered(_flush_info_lines):
+            bpy.app.timers.register(
+                _flush_info_lines,
+                first_interval=0.05,
+                persistent=True,
+            )
+    except (RuntimeError, ValueError):
+        _PENDING_INFO_LINES.clear()
+
+
+def _flush_info_lines():
+    try:
+        while _PENDING_INFO_LINES:
+            chunk: list[str] = []
+            size = 0
+            while _PENDING_INFO_LINES and len(chunk) < 100 and size < 16000:
+                line = _PENDING_INFO_LINES.pop(0)
+                chunk.append(line)
+                size += len(line) + 1
+            bpy.ops.lore.log_message("EXEC_DEFAULT", message="\n".join(chunk))
+    except Exception:  # noqa: BLE001 - logging must never break the UI timer
+        _PENDING_INFO_LINES.clear()
+    return None
 
 
 def _resolution_or_report(operator, context) -> str | None:
@@ -38,41 +80,120 @@ def _state_for_availability() -> tuple[bool, bool]:
     return bool(bpy.data.is_dirty), bool(file_path and os.path.isfile(file_path))
 
 
-def _missing_library_paths() -> tuple[str, ...]:
-    """Relative linked libraries that are absent from the working tree.
+def _relative_library_paths() -> tuple[str, ...]:
+    """Raw ``//``-relative linked library paths of the current .blend.
 
-    Blender stores relative links with a ``//`` prefix.  Absolute paths and
-    links outside the Lore workspace are ignored by the view helper.
+    Packed libraries and absolute paths are ignored, matching Lore view rules.
     """
 
-    file_path = bpy.data.filepath
-    if not file_path:
-        return ()
     try:
         libraries = list(bpy.data.libraries)
     except (AttributeError, RuntimeError):
         return ()
-    library_paths: list[str] = []
+    paths: list[str] = []
     for library in libraries:
         if getattr(library, "packed_file", None) is not None:
             continue
         filepath = str(getattr(library, "filepath", "") or "")
-        if filepath:
-            library_paths.append(filepath)
-    return views.missing_relative_libraries(file_path, library_paths)
+        if filepath.startswith("//"):
+            paths.append(filepath)
+    return tuple(paths)
 
 
 def _has_relative_libraries() -> bool:
     """Whether the current .blend links any library with a ``//`` path."""
 
-    try:
-        libraries = list(bpy.data.libraries)
-    except (AttributeError, RuntimeError):
-        return False
-    for library in libraries:
-        if getattr(library, "packed_file", None) is not None:
+    return bool(_relative_library_paths())
+
+
+def _relative_external_paths() -> tuple[str, ...]:
+    """Raw ``//``-relative file references stored in the current .blend.
+
+    Covers image textures, movie clips, sounds, fonts, volumes and cache
+    files.  Datablocks that belong to a linked library are skipped: that
+    library is inspected separately, where its own relative paths resolve
+    against its own directory.
+    """
+
+    collections = (
+        ("images", True),
+        ("movieclips", False),
+        ("sounds", False),
+        ("fonts", False),
+        ("volumes", False),
+        ("cache_files", False),
+    )
+    paths: list[str] = []
+    seen: set[str] = set()
+    for name, is_images in collections:
+        try:
+            collection = getattr(bpy.data, name, None)
+            if collection is None:
+                continue
+            datablocks = list(collection)
+        except (AttributeError, RuntimeError):
             continue
-        if str(getattr(library, "filepath", "") or "").startswith("//"):
+        for datablock in datablocks:
+            if getattr(datablock, "library", None) is not None:
+                continue
+            if getattr(datablock, "packed_file", None) is not None:
+                continue
+            if is_images:
+                source = str(getattr(datablock, "source", "") or "")
+                if source in {"VIEWER", "GENERATED", "COMPOSITING"}:
+                    continue
+            filepath = str(getattr(datablock, "filepath", "") or "")
+            if filepath.startswith("//") and filepath not in seen:
+                seen.add(filepath)
+                paths.append(filepath)
+    return tuple(paths)
+
+
+def _missing_library_paths() -> tuple[str, ...]:
+    """Relative linked libraries that are absent from the working tree."""
+
+    file_path = bpy.data.filepath
+    if not file_path:
+        return ()
+    return views.missing_relative_libraries(file_path, _relative_library_paths())
+
+
+def _missing_dependency_paths() -> tuple[str, ...]:
+    """Missing immediate dependencies: linked libraries and referenced files."""
+
+    file_path = bpy.data.filepath
+    if not file_path:
+        return ()
+    missing: list[str] = []
+    seen: set[str] = set()
+    for relative in (
+        *views.missing_relative_libraries(file_path, _relative_library_paths()),
+        *views.missing_relative_files(file_path, _relative_external_paths()),
+    ):
+        key = models.path_key(relative)
+        if key in seen:
+            continue
+        seen.add(key)
+        missing.append(relative)
+    return tuple(missing)
+
+
+def _has_present_relative_libraries() -> bool:
+    """Whether a repo-relative linked library exists on disk and can be scanned."""
+
+    file_path = bpy.data.filepath
+    if not file_path:
+        return False
+    root = models.find_repo_root(file_path)
+    if root is None:
+        return False
+    for raw in _relative_library_paths():
+        absolute = views.resolve_relative_path(file_path, raw)
+        if (
+            absolute is not None
+            and os.path.exists(absolute)
+            and models.relative_to_root(absolute, root)
+        ):
             return True
     return False
 
@@ -312,6 +433,18 @@ class _LoreModalMixin:
     def _handle_modal_failure(self, context, exc: BaseException):
         self._remove_modal_timer()
         runtime.end_mutation()
+        if isinstance(exc, OperationCancelled):
+            message = exc.summary or iface_("The Lore operation was cancelled.")
+            runtime.set_notice(
+                message,
+                iface_(
+                    "Lore was stopped before the operation finished. File changes may "
+                    "be partial; run the action again to finish it."
+                ),
+            )
+            _emit_info_lines([message])
+            runtime.request_refresh()
+            return {"FINISHED"}
         summary, detail = runtime.error_summary(exc)
         runtime.set_notice(summary, detail, is_error=True)
         self.report({"ERROR"}, summary)
@@ -390,6 +523,76 @@ class LORE_OT_refresh(bpy.types.Operator):
             self.report({"ERROR"}, iface_("The Lore CLI is not available."))
             return {"CANCELLED"}
         runtime.request_refresh()
+        return {"FINISHED"}
+
+
+class LORE_OT_log_message(bpy.types.Operator):
+    bl_idname = "lore.log_message"
+    bl_label = "Log Lore Info"
+    bl_description = "Write text to Blender's Info log"
+    bl_options = {"INTERNAL"}
+
+    message: StringProperty(
+        name="Message",
+        description="Text to write to the Info editor",
+        default="",
+    )
+
+    def _report_lines(self) -> None:
+        for line in self.message.splitlines():
+            if line:
+                self.report({"INFO"}, line)
+
+    def _cleanup(self) -> None:
+        timer = getattr(self, "_lore_log_timer", None)
+        window_manager = getattr(self, "_lore_log_wm", None)
+        self._lore_log_timer = None
+        self._lore_log_wm = None
+        if timer is not None and window_manager is not None:
+            try:
+                window_manager.event_timer_remove(timer)
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+
+    def execute(self, context):
+        window_manager = context.window_manager
+        window = context.window
+        if window_manager is None or window is None:
+            self._report_lines()
+            return {"FINISHED"}
+        self._lore_log_wm = window_manager
+        try:
+            self._lore_log_timer = window_manager.event_timer_add(0.01, window=window)
+            window_manager.modal_handler_add(self)
+        except Exception:  # noqa: BLE001 - fall back to a plain report
+            self._cleanup()
+            self._report_lines()
+            return {"FINISHED"}
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        self._report_lines()
+        self._cleanup()
+        return {"FINISHED"}
+
+    def cancel(self, context):
+        self._cleanup()
+        return None
+
+
+class LORE_OT_cancel_mutation(bpy.types.Operator):
+    bl_idname = "lore.cancel_mutation"
+    bl_label = "Cancel Sync View"
+    bl_description = "Stop the running Lore sync view before it finishes"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        if not runtime.request_cancel_mutation():
+            self.report({"INFO"}, iface_("No cancellable Lore operation is running."))
+            return {"CANCELLED"}
+        self.report({"INFO"}, iface_("Cancelling the Lore sync..."))
         return {"FINISHED"}
 
 
@@ -980,8 +1183,8 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
     bl_idname = "lore.sync_view"
     bl_label = "Sync View for Missing Libraries"
     bl_description = (
-        "Add missing relative linked libraries to the Lore view and sync them into "
-        "the working tree. Absolute library paths are ignored"
+        "Add missing relative linked libraries, and the files they reference, to the "
+        "Lore view and sync them into the working tree. Absolute paths are ignored"
     )
     bl_options = {"REGISTER"}
 
@@ -989,7 +1192,6 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
     # Lore's per-file progress to the native Blender progress bar.
     _lore_block_input = False
     _lore_shows_progress = True
-    _lore_requested_paths: tuple[str, ...] = ()
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
@@ -1009,10 +1211,12 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, availability.reason)
             return {"CANCELLED"}
 
-        if not _missing_library_paths():
+        if not _missing_dependency_paths() and not _has_present_relative_libraries():
             runtime.set_notice(
                 iface_("No missing linked libraries to add to the Lore view."),
-                iface_("Every relative linked library is already on disk."),
+                iface_(
+                    "Every relative linked library and referenced file is already on disk."
+                ),
             )
             return {"FINISHED"}
 
@@ -1035,10 +1239,12 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             icon="FILE_BLEND",
         )
 
-        missing = _missing_library_paths()
+        missing = _missing_dependency_paths()
         box = layout.box()
         box.label(
-            text=iface_("Missing linked libraries: {count}").format(count=len(missing)),
+            text=iface_("Missing linked libraries and files: {count}").format(
+                count=len(missing)
+            ),
             icon="LINKED",
         )
         for relative_path in missing[:6]:
@@ -1061,9 +1267,11 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             layout,
             context,
             iface_(
-                "These relative library paths are added to the existing Lore view, then "
-                "Lore syncs the workspace to the branch's latest revision. Absolute "
-                "library links are ignored. The current .blend is reloaded after the sync."
+                "These relative paths are added to the existing Lore view, then Lore "
+                "syncs the workspace to the branch's latest revision. Each linked "
+                "library's folder is included as a whole so textures and other files "
+                "kept beside it are synced too. Absolute paths are ignored. The "
+                "current .blend is reloaded after the sync."
             ),
             fallback_width=_DIALOG_WIDTH,
         )
@@ -1087,11 +1295,14 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, availability.reason)
             return {"CANCELLED"}
 
-        missing = _missing_library_paths()
-        if not missing:
+        linked_libraries = _relative_library_paths()
+        missing = _missing_dependency_paths()
+        if not missing and not _has_present_relative_libraries():
             runtime.set_notice(
                 iface_("No missing linked libraries to add to the Lore view."),
-                iface_("Every relative linked library is already on disk."),
+                iface_(
+                    "Every relative linked library and referenced file is already on disk."
+                ),
             )
             return {"FINISHED"}
 
@@ -1107,7 +1318,8 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         runtime.clear_notice()
 
         file_path = bpy.data.filepath
-        self._lore_requested_paths = missing
+        cancel_event = threading.Event()
+        runtime.set_mutation_cancel(cancel_event.set)
 
         def job():
             return workflows.sync_view_for_libraries(
@@ -1115,6 +1327,8 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
                 file_path,
                 missing,
                 on_progress=self._report_progress,
+                linked_libraries=linked_libraries,
+                cancel_event=cancel_event,
             )
 
         return self._start_modal_job(
@@ -1127,9 +1341,26 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         self._remove_modal_timer()
         runtime.end_mutation()
 
+        def log_info(lines) -> None:
+            _emit_info_lines(lines)
+
         file_path = bpy.data.filepath
         file_name = os.path.basename(file_path) if file_path else iface_("the .blend")
-        requested = self._lore_requested_paths
+        requested = outcome.synced_paths
+        directories = outcome.synced_directories
+
+        if not requested and not directories:
+            summary = iface_(
+                "No missing linked libraries or referenced files to add to the Lore view."
+            )
+            detail = iface_(
+                "Every relative linked library and its referenced files are already "
+                "on disk."
+            )
+            log_info([summary, detail])
+            runtime.set_notice(summary, detail)
+            runtime.request_refresh()
+            return {"FINISHED"}
 
         still_missing: tuple[str, ...] = ()
         if file_path:
@@ -1149,35 +1380,50 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
 
         if still_missing:
             summary = iface_(
-                "Synced the Lore view, but {missing} of {total} library link(s) are "
+                "Synced the Lore view, but {missing} of {total} linked file(s) are "
                 "still missing."
             ).format(missing=len(still_missing), total=len(requested))
-            detail_lines = [
-                "\n".join(still_missing),
-                iface_("They may not exist on this revision, or Lore left them out."),
-            ]
+            explanation = iface_(
+                "They may not exist on this revision, or Lore left them out."
+            )
+            info_lines = [summary, iface_("Still missing paths:"), *still_missing, explanation]
+            sidebar_detail = explanation
             if reload_note:
-                detail_lines.append(reload_note)
-            runtime.set_notice(summary, "\n".join(detail_lines), is_error=True)
+                info_lines.append(reload_note)
+                sidebar_detail += "\n" + reload_note
+            log_info(info_lines)
+            runtime.set_notice(summary, sidebar_detail, is_error=True)
         else:
-            summary = iface_(
-                "Synced the Lore view for {count} missing library link(s)."
-            ).format(count=len(requested))
-            if outcome.added_rules:
-                detail_lines = [
-                    iface_("Added view rules:")
-                    + "\n"
-                    + "\n".join(outcome.added_rules)
-                ]
+            if requested and directories:
+                summary = iface_(
+                    "Synced the Lore view for {files} missing linked file(s) and "
+                    "{folders} linked library folder(s)."
+                ).format(files=len(requested), folders=len(directories))
+            elif requested:
+                summary = iface_(
+                    "Synced the Lore view for {count} missing linked file(s)."
+                ).format(count=len(requested))
             else:
-                detail_lines = [
-                    iface_(
-                        "The missing libraries were already listed in the Lore view."
-                    )
-                ]
+                summary = iface_(
+                    "Synced the Lore view for {count} linked library folder(s)."
+                ).format(count=len(directories))
+            info_lines = [summary]
+            sidebar_detail = ""
+            if outcome.added_rules:
+                info_lines.append(iface_("Added view rules:"))
+                info_lines.extend(outcome.added_rules)
+            else:
+                already_listed = iface_(
+                    "The missing paths were already listed in the Lore view."
+                )
+                info_lines.append(already_listed)
+                sidebar_detail = already_listed
             if reload_note:
-                detail_lines.append(reload_note)
-            runtime.set_notice(summary, "\n".join(detail_lines))
+                info_lines.append(reload_note)
+                if not sidebar_detail:
+                    sidebar_detail = reload_note
+            log_info(info_lines)
+            runtime.set_notice(summary, sidebar_detail)
 
         if unsaved:
             runtime.request_refresh()
@@ -1499,6 +1745,8 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
 
 classes = (
     LORE_OT_refresh,
+    LORE_OT_log_message,
+    LORE_OT_cancel_mutation,
     LORE_OT_open_preferences,
     LORE_OT_use_path,
     LORE_OT_test_cli,

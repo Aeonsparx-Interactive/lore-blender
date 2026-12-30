@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -87,6 +88,8 @@ class DiscardOutcome:
 class SyncViewOutcome:
     added_rules: tuple[str, ...]
     revision_number: int
+    synced_paths: tuple[str, ...] = ()
+    synced_directories: tuple[str, ...] = ()
 
 
 def _working_directory(blend_file: str) -> str:
@@ -568,38 +571,113 @@ def _sync_progress_fraction(event: dict[str, Any]) -> float | None:
     return None
 
 
+def _run_view_sync_pass(
+    executable: str,
+    cwd: str,
+    lore_directory: str,
+    view_content: str,
+    *,
+    on_event: Callable[[dict[str, Any]], None] | None,
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """Run one ``lore sync --view`` with a temporary view file.
+
+    Returns the revision number reported by Lore (0 when absent) and always
+    removes the temporary view file.
+    """
+
+    temp_path = ""
+    try:
+        try:
+            handle = tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix="lore-blender-view-",
+                suffix=".view",
+                dir=lore_directory,
+                delete=False,
+            )
+        except OSError as exc:
+            raise LoreError(
+                iface_("The Lore view filter could not be written."),
+                str(exc),
+            ) from exc
+        temp_path = handle.name
+        try:
+            handle.write(view_content)
+        finally:
+            handle.close()
+
+        result = cli.run_lore(
+            executable,
+            ["sync", "--view", temp_path],
+            cwd=cwd,
+            on_event=on_event,
+            cancel_event=cancel_event,
+        )
+        cli.raise_on_failure(result, view_action())
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+    revision_number = 0
+    for event in result.events_named("revisionSyncRevision"):
+        data = event.get("data")
+        if isinstance(data, dict):
+            try:
+                revision_number = int(data.get("revisionNumber") or 0)
+            except (TypeError, ValueError):
+                revision_number = 0
+    return revision_number
+
+
 def sync_view_for_libraries(
     executable: str,
     blend_file: str,
     missing_relative_paths: Sequence[str],
     *,
     on_progress: Callable[[float], None] | None = None,
+    linked_libraries: Sequence[str] = (),
+    cancel_event: threading.Event | None = None,
 ) -> SyncViewOutcome:
-    """Add missing library paths to the instance view and sync them to disk.
+    """Add missing dependency paths to the instance view and sync them to disk.
 
-    The instance's existing view is extended: every missing relative library
-    gets an anchored re-inclusion rule appended, and Lore writes the resulting
+    The instance's existing view is extended and Lore writes the resulting
     filter itself through ``lore sync --view``.  A workspace without a view
     filter is left untouched because it already materializes the whole
     repository.
 
+    ``linked_libraries`` are the current file's raw relative (``//``) library
+    references.  For each linked library in a repository subfolder, that
+    folder is re-included as a whole (``!/folder/``); Lore then materializes
+    the library together with the textures and other files kept beside it,
+    without opening the library in a second Blender process.  A library that
+    lives directly in the repository root cannot re-include the root without
+    defeating the view filter, so a missing root-level library is added as an
+    individual file rule.
+
     ``on_progress`` receives the overall sync completion as a fraction in
     ``0..1``, updated from Lore's ``revisionSyncProgress`` events while the
-    sync is still running.
+    sync is still running.  Setting ``cancel_event`` stops the Lore process and
+    raises ``OperationCancelled``.
     """
 
-    paths: list[str] = []
-    seen: set[str] = set()
+    file_targets: list[str] = []
+    seen_files: set[str] = set()
     for relative_path in missing_relative_paths:
         normalized = str(relative_path or "").replace("\\", "/").strip("/")
         if not normalized:
             continue
         key = models.path_key(normalized)
-        if key in seen:
+        if key in seen_files:
             continue
-        seen.add(key)
-        paths.append(normalized)
-    if not paths:
+        seen_files.add(key)
+        file_targets.append(normalized)
+    if not file_targets and not linked_libraries:
         raise LoreError(iface_("No missing linked libraries to add to the Lore view."))
 
     root = _require_repo_root(blend_file)
@@ -621,65 +699,85 @@ def sync_view_for_libraries(
             ),
         )
 
-    update = views.updated_view_content(existing_view, paths)
+    directory_targets: list[str] = []
+    seen_directories: set[str] = set()
+    root_library_targets: list[str] = []
+    for raw_reference in linked_libraries:
+        absolute = views.resolve_relative_path(blend_file, str(raw_reference or ""))
+        if absolute is None:
+            continue
+        relative = models.relative_to_root(absolute, root)
+        if not relative:
+            continue
+        normalized = relative.replace("\\", "/").strip("/")
+        if not normalized:
+            continue
+        parent = os.path.dirname(normalized)
+        if parent:
+            key = models.path_key(parent)
+            if key not in seen_directories:
+                seen_directories.add(key)
+                directory_targets.append(parent)
+        elif not os.path.exists(absolute):
+            key = models.path_key(normalized)
+            if key not in seen_files:
+                seen_files.add(key)
+                root_library_targets.append(normalized)
+
+    expected_paths: list[str] = []
+    expected_keys: set[str] = set()
+    for relative_path in (*file_targets, *root_library_targets):
+        key = models.path_key(relative_path)
+        if key in expected_keys:
+            continue
+        expected_keys.add(key)
+        expected_paths.append(relative_path)
+
+    directory_keys = [models.path_key(directory) for directory in directory_targets]
+
+    def covered_by_directory(relative_path: str) -> bool:
+        key = models.path_key(relative_path)
+        return any(key.startswith(directory + "/") for directory in directory_keys)
+
+    rule_files = [
+        relative_path
+        for relative_path in expected_paths
+        if not covered_by_directory(relative_path)
+    ]
+    update = views.updated_view_content(
+        existing_view,
+        rule_files,
+        directory_paths=directory_targets,
+    )
+    if not update.added_rules and not expected_paths:
+        return SyncViewOutcome(added_rules=(), revision_number=0)
+
     cwd = _working_directory(blend_file)
     lore_directory = os.path.join(root, ".lore")
-    temp_path = ""
-    try:
-        try:
-            handle = tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="\n",
-                prefix="lore-blender-view-",
-                suffix=".view",
-                dir=lore_directory,
-                delete=False,
-            )
-        except OSError as exc:
-            raise LoreError(
-                iface_("The Lore view filter could not be written."),
-                str(exc),
-            ) from exc
-        temp_path = handle.name
-        try:
-            handle.write(update.content)
-        finally:
-            handle.close()
 
-        def handle_event(event: dict[str, Any]) -> None:
-            if on_progress is None:
-                return
-            fraction = _sync_progress_fraction(event)
-            if fraction is not None:
-                on_progress(fraction)
+    def handle_event(event: dict[str, Any]) -> None:
+        if on_progress is None:
+            return
+        fraction = _sync_progress_fraction(event)
+        if fraction is not None:
+            on_progress(fraction)
 
-        result = cli.run_lore(
-            executable,
-            ["sync", "--view", temp_path],
-            cwd=cwd,
-            on_event=handle_event if on_progress is not None else None,
-        )
-        cli.raise_on_failure(result, view_action())
-    finally:
-        if temp_path:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-
-    revision_number = 0
-    for event in result.events_named("revisionSyncRevision"):
-        data = event.get("data")
-        if isinstance(data, dict):
-            try:
-                revision_number = int(data.get("revisionNumber") or 0)
-            except (TypeError, ValueError):
-                revision_number = 0
+    revision_number = _run_view_sync_pass(
+        executable,
+        cwd,
+        lore_directory,
+        update.content,
+        on_event=handle_event if on_progress is not None else None,
+        cancel_event=cancel_event,
+    )
+    if on_progress is not None:
+        on_progress(1.0)
 
     return SyncViewOutcome(
         added_rules=update.added_rules,
         revision_number=revision_number,
+        synced_paths=tuple(expected_paths),
+        synced_directories=tuple(directory_targets),
     )
 
 

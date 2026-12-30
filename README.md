@@ -104,11 +104,21 @@ Use **Refresh Status** after another tool changes the repository.
 
 **Sync View for Missing Libraries** runs in the background while Blender stays
 usable: the panel shows a native progress bar driven by Lore's sync events,
-and the operation can be watched without blocking the viewport. When the sync
-finishes, the current `.blend` is reloaded so the newly materialized libraries
-load. If you make unsaved changes while it runs, the automatic reload is
-skipped and the notice tells you to reload the file yourself, so those edits
-are not discarded.
+and the operation can be watched without blocking the viewport. It also adds
+each linked library's repository folder to the view as a whole (`!/folder/`),
+so textures and other files kept beside the library (for example a `textures/`
+subfolder) are materialized together in a single sync, without opening the
+library in another Blender process. A missing library directly in the
+repository root is added as an individual file because re-including the root
+would defeat the view filter. When the sync finishes, the current `.blend` is
+reloaded so the newly materialized libraries and textures load. If you make
+unsaved changes while it runs, the automatic reload is skipped and the notice
+tells you to reload the file yourself, so those edits are not discarded.
+While the sync runs, the panel shows a **Cancel Sync View** button; cancelling
+stops Lore early (run the action again to finish partial changes). The sidebar
+notice is kept to a short summary, while the detailed list of added view rules
+or still-missing paths is written to Blender's Info editor instead of flooding
+the panel.
 
 ### Diff a revision
 

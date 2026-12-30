@@ -60,6 +60,7 @@ _notice: Notice | None = None
 _mutation_busy = False
 _mutation_label = ""
 _mutation_progress: float | None = None
+_mutation_cancel: Callable[[], None] | None = None
 
 _read_current: _ReadTask | None = None
 _read_pending: dict[str, _ReadTask] = {}
@@ -170,6 +171,34 @@ def set_mutation_progress(value: float) -> None:
         return
     _mutation_progress = fraction
     tag_redraw()
+
+
+def set_mutation_cancel(callback: Callable[[], None] | None) -> None:
+    """Register how the active mutation can be cancelled."""
+
+    global _mutation_cancel
+    _mutation_cancel = callback if _mutation_busy else None
+    tag_redraw()
+
+
+def can_cancel_mutation() -> bool:
+    return _mutation_busy and _mutation_cancel is not None
+
+
+def request_cancel_mutation() -> bool:
+    """Ask the active mutation to stop; returns whether a request was made."""
+
+    global _mutation_cancel
+    if not _mutation_busy or _mutation_cancel is None:
+        return False
+    callback = _mutation_cancel
+    _mutation_cancel = None
+    tag_redraw()
+    try:
+        callback()
+    except Exception:  # noqa: BLE001 - a cancel hook must not break the UI
+        return False
+    return True
 
 
 def busy_label() -> str | None:
@@ -420,22 +449,24 @@ def request_cli_health() -> None:
 def begin_mutation(label: str) -> bool:
     """Reserve the one mutation slot or explain why it is unavailable."""
 
-    global _mutation_busy, _mutation_label, _mutation_progress
+    global _mutation_busy, _mutation_label, _mutation_progress, _mutation_cancel
     if _mutation_busy or _read_current is not None or _read_pending:
         return False
     _mutation_busy = True
     _mutation_label = label
     _mutation_progress = None
+    _mutation_cancel = None
     tag_redraw()
     return True
 
 
 def end_mutation() -> None:
-    global _mutation_busy, _mutation_label, _mutation_progress
+    global _mutation_busy, _mutation_label, _mutation_progress, _mutation_cancel
     if _mutation_busy:
         _mutation_busy = False
         _mutation_label = ""
         _mutation_progress = None
+        _mutation_cancel = None
         tag_redraw()
 
 
@@ -464,7 +495,7 @@ def on_preferences_changed() -> None:
 def enable() -> None:
     global _enabled, _read_current, _read_done, _notice, _health
     global _resolution, _resolution_key, _bundle, _status_error
-    global _mutation_busy, _mutation_label, _mutation_progress
+    global _mutation_busy, _mutation_label, _mutation_progress, _mutation_cancel
     _enabled = True
     _read_current = None
     _read_pending.clear()
@@ -478,6 +509,7 @@ def enable() -> None:
     _mutation_busy = False
     _mutation_label = ""
     _mutation_progress = None
+    _mutation_cancel = None
 
     if not bpy.app.timers.is_registered(_pump):
         bpy.app.timers.register(_pump, first_interval=_PUMP_INTERVAL, persistent=True)
@@ -489,7 +521,8 @@ def enable() -> None:
 
 
 def disable() -> None:
-    global _enabled, _read_current, _mutation_busy, _mutation_label, _mutation_progress
+    global _enabled, _read_current, _mutation_busy, _mutation_label
+    global _mutation_progress, _mutation_cancel
     _enabled = False
     try:
         if bpy.app.timers.is_registered(_pump):
@@ -501,6 +534,7 @@ def disable() -> None:
     _mutation_busy = False
     _mutation_label = ""
     _mutation_progress = None
+    _mutation_cancel = None
     tag_redraw()
 
 

@@ -21,3 +21,11 @@ class LoreError(Exception):
         if not self.detail:
             return self.summary
         return f"{self.summary}\n{self.detail}"
+
+
+class OperationCancelled(Exception):
+    """Raised when the user cancels a running Lore operation."""
+
+    def __init__(self, summary: str):
+        super().__init__(summary)
+        self.summary = summary

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .errors import LoreError
+from .errors import LoreError, OperationCancelled
 from .i18n import iface_
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -130,6 +130,7 @@ class CommandResult:
     events: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     parse_errors: tuple[str, ...] = field(default_factory=tuple)
     timed_out: bool = False
+    cancelled: bool = False
 
     @property
     def complete(self) -> dict[str, Any] | None:
@@ -155,7 +156,7 @@ class CommandResult:
 
     @property
     def successful(self) -> bool:
-        if self.timed_out:
+        if self.cancelled or self.timed_out:
             return False
         if self.complete is not None:
             return self.returncode == 0 and self.status_code == 0
@@ -247,8 +248,18 @@ def _run_lore_streaming(
     env: Mapping[str, str] | None,
     timeout: float | None,
     on_event: Callable[[dict[str, Any]], None],
+    cancel_event: threading.Event | None = None,
 ) -> CommandResult:
     """Run one Lore command and report each NDJSON event as it arrives."""
+
+    if cancel_event is not None and cancel_event.is_set():
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=-1,
+            stdout="",
+            stderr="",
+            cancelled=True,
+        )
 
     try:
         options: dict[str, Any] = {
@@ -275,6 +286,30 @@ def _run_lore_streaming(
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
+    cancel_triggered = threading.Event()
+    stop_watcher = threading.Event()
+    watcher: threading.Thread | None = None
+
+    if cancel_event is not None:
+
+        def watch_cancel() -> None:
+            while not stop_watcher.is_set():
+                if cancel_event.is_set():
+                    cancel_triggered.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    return
+                if stop_watcher.wait(0.05):
+                    return
+
+        watcher = threading.Thread(
+            target=watch_cancel,
+            name="lore-cancel",
+            daemon=True,
+        )
+        watcher.start()
 
     def read_stderr() -> None:
         try:
@@ -321,11 +356,14 @@ def _run_lore_streaming(
         except OSError:
             pass
     finally:
+        stop_watcher.set()
         try:
             if process.stdout is not None:
                 process.stdout.close()
         except OSError:
             pass
+    if watcher is not None:
+        watcher.join(timeout=1.0)
     stderr_thread.join(timeout=1.0)
     try:
         if process.stderr is not None:
@@ -334,6 +372,17 @@ def _run_lore_streaming(
         pass
     stdout = "".join(stdout_chunks)
     stderr = "".join(stderr_chunks)
+    if cancel_triggered.is_set():
+        events, parse_errors = parse_json_lines(stdout)
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=process.returncode if process.returncode is not None else -1,
+            stdout=stdout,
+            stderr=stderr,
+            events=events,
+            parse_errors=parse_errors,
+            cancelled=True,
+        )
     if os_error is not None:
         return CommandResult(
             argv=tuple(argv),
@@ -370,6 +419,7 @@ def run_lore(
     timeout: float | None = None,
     json_mode: bool = True,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> CommandResult:
     """Run one Lore command and capture its structured output.
 
@@ -379,17 +429,20 @@ def run_lore(
 
     When ``on_event`` is given, stdout is read line by line and each parsed
     NDJSON event is passed to the callback as soon as it arrives, so callers
-    can report live progress while the command is still running.
+    can report live progress while the command is still running.  When
+    ``cancel_event`` is set while the process is running, the process is
+    terminated and the result is marked ``cancelled``.
     """
 
     argv = lore_argv(executable, args, local=local, json_mode=json_mode)
-    if on_event is not None:
+    if on_event is not None or cancel_event is not None:
         return _run_lore_streaming(
             argv,
             cwd=cwd,
             env=env,
             timeout=timeout,
-            on_event=on_event,
+            on_event=on_event if on_event is not None else (lambda event: None),
+            cancel_event=cancel_event,
         )
     try:
         options: dict[str, Any] = {
@@ -449,6 +502,10 @@ def _service_or_busy_message(message: str, code: int | None) -> str:
 def raise_on_failure(result: CommandResult, summary: str) -> None:
     """Translate a failed invocation into a user-facing ``LoreError``."""
 
+    if result.cancelled:
+        raise OperationCancelled(
+            iface_("{action} was cancelled.").format(action=iface_(summary))
+        )
     if result.successful:
         return
     if result.timed_out:

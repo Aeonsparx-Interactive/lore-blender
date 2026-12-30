@@ -1,9 +1,10 @@
-"""Lore view-filter helpers for missing linked Blender libraries.
+"""Lore view-filter helpers for missing Blender dependencies.
 
 Lore's view filter (``.lore/view`` in the repository instance) decides which
 paths are materialized in the working tree.  Blender stores relative links to
-other ``.blend`` libraries as ``//``-prefixed paths; a missing library whose
-repository-relative path is outside the view can be restored by adding a
+other ``.blend`` libraries and external files (textures, movie clips, sounds,
+fonts, volumes, cache files) as ``//``-prefixed paths; a missing reference
+whose repository-relative path is outside the view can be restored by adding a
 re-inclusion rule for it and running ``lore sync --view <file>``.
 
 Everything here is ``bpy``-free so path mapping and view merging can be tested
@@ -41,32 +42,40 @@ def read_instance_view(repo_root: str | os.PathLike[str]) -> str | None:
         ) from exc
 
 
-def _resolve_relative_link(blend_file: str, library_path: str) -> str | None:
-    """Resolve one ``//``-relative library link to an absolute path.
+def resolve_relative_path(base_file: str, relative_path: str) -> str | None:
+    """Resolve one ``//``-relative reference against the file that stores it.
 
-    Absolute links, and anything not using Blender's ``//`` relative prefix,
-    return None and are ignored by the caller.
+    Absolute paths, and anything not using Blender's ``//`` relative prefix,
+    return None and are ignored by the caller.  Blender resolves ``//`` paths
+    in a linked library relative to that library file, so ``base_file`` must be
+    the ``.blend`` that contains the reference.
     """
 
-    if not library_path or not library_path.startswith("//"):
+    if not relative_path or not relative_path.startswith("//"):
         return None
-    suffix = library_path[2:].replace("\\", "/").strip()
+    suffix = relative_path[2:].replace("\\", "/").strip()
     parts = [part for part in suffix.split("/") if part]
     if not parts:
         return None
-    blend_directory = os.path.dirname(os.path.abspath(blend_file))
-    return os.path.normpath(os.path.join(blend_directory, *parts))
+    base_directory = os.path.dirname(os.path.abspath(base_file))
+    return os.path.normpath(os.path.join(base_directory, *parts))
 
 
-def missing_relative_libraries(
+def _resolve_relative_link(blend_file: str, library_path: str) -> str | None:
+    """Resolve one ``//``-relative library link to an absolute path."""
+
+    return resolve_relative_path(blend_file, library_path)
+
+
+def missing_relative_files(
     blend_file: str,
-    library_paths: Iterable[str],
+    file_paths: Iterable[str],
 ) -> tuple[str, ...]:
-    """Return repository-relative paths for missing ``//``-relative links.
+    """Return repository-relative paths for missing ``//``-relative references.
 
-    Absolute paths are ignored, as are relative links that resolve outside the
-    Lore workspace or whose file is already present on disk.  Duplicates are
-    collapsed using Lore's path comparison rules.
+    Absolute paths are ignored, as are relative references that resolve
+    outside the Lore workspace or whose file is already present on disk.
+    Duplicates are collapsed using Lore's path comparison rules.
     """
 
     root = models.find_repo_root(blend_file)
@@ -74,8 +83,8 @@ def missing_relative_libraries(
         return ()
     missing: list[str] = []
     seen: set[str] = set()
-    for library_path in library_paths:
-        absolute = _resolve_relative_link(blend_file, str(library_path or ""))
+    for file_path in file_paths:
+        absolute = resolve_relative_path(blend_file, str(file_path or ""))
         if absolute is None or os.path.exists(absolute):
             continue
         relative = models.relative_to_root(absolute, root)
@@ -89,9 +98,25 @@ def missing_relative_libraries(
     return tuple(missing)
 
 
+def missing_relative_libraries(
+    blend_file: str,
+    library_paths: Iterable[str],
+) -> tuple[str, ...]:
+    """Return repository-relative paths for missing ``//``-relative links."""
+
+    return missing_relative_files(blend_file, library_paths)
+
+
 def view_rule_for_path(relative_path: str) -> str:
     normalized = relative_path.replace("\\", "/").strip("/")
     return f"!/{normalized}"
+
+
+def view_rule_for_directory(relative_directory: str) -> str:
+    """Re-include a repository-relative directory and everything below it."""
+
+    normalized = relative_directory.replace("\\", "/").strip("/")
+    return f"!/{normalized}/"
 
 
 def view_has_exclusions(text: str) -> bool:
@@ -112,7 +137,12 @@ class ViewUpdate:
     added_rules: tuple[str, ...]
 
 
-def updated_view_content(existing_text: str, relative_paths: Sequence[str]) -> ViewUpdate:
+def updated_view_content(
+    existing_text: str,
+    relative_paths: Sequence[str],
+    *,
+    directory_paths: Sequence[str] = (),
+) -> ViewUpdate:
     """Append missing re-inclusion rules to an existing view filter."""
 
     existing_rules = {
@@ -126,6 +156,16 @@ def updated_view_content(existing_text: str, relative_paths: Sequence[str]) -> V
         if not normalized:
             continue
         rule = view_rule_for_path(normalized)
+        key = rule.casefold()
+        if key in existing_rules:
+            continue
+        existing_rules.add(key)
+        added.append(rule)
+    for relative_directory in directory_paths:
+        normalized = relative_directory.replace("\\", "/").strip("/")
+        if not normalized:
+            continue
+        rule = view_rule_for_directory(normalized)
         key = rule.casefold()
         if key in existing_rules:
             continue
