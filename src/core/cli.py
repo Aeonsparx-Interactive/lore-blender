@@ -6,9 +6,10 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .errors import LoreError
 from .i18n import iface_
@@ -224,6 +225,141 @@ def parse_json_lines(text: str) -> tuple[tuple[dict[str, Any], ...], tuple[str, 
     return tuple(events), tuple(parse_errors)
 
 
+def _parse_event_line(line: str) -> dict[str, Any] | None:
+    """Return one NDJSON event from a stdout line, or ``None`` for noise."""
+
+    stripped = line.strip()
+    if not stripped:
+        return None
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(value, dict) and isinstance(value.get("tagName"), str):
+        return value
+    return None
+
+
+def _run_lore_streaming(
+    argv: list[str],
+    *,
+    cwd: str | os.PathLike[str],
+    env: Mapping[str, str] | None,
+    timeout: float | None,
+    on_event: Callable[[dict[str, Any]], None],
+) -> CommandResult:
+    """Run one Lore command and report each NDJSON event as it arrives."""
+
+    try:
+        options: dict[str, Any] = {
+            "cwd": os.fspath(cwd),
+            "env": _environment(env),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "shell": False,
+        }
+        if os.name == "nt":
+            options["creationflags"] = CREATE_NO_WINDOW
+        process = subprocess.Popen(argv, **options)
+    except OSError as exc:
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=-1,
+            stdout="",
+            stderr=str(exc),
+        )
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def read_stderr() -> None:
+        try:
+            if process.stderr is not None:
+                stderr_chunks.append(process.stderr.read())
+        except (OSError, ValueError):
+            pass
+
+    stderr_thread = threading.Thread(
+        target=read_stderr,
+        name="lore-stderr",
+        daemon=True,
+    )
+    stderr_thread.start()
+    timed_out = False
+    os_error: OSError | None = None
+    try:
+        if process.stdout is None:
+            raise OSError("The Lore process did not provide an output stream.")
+        for line in process.stdout:
+            stdout_chunks.append(line)
+            event = _parse_event_line(line)
+            if event is not None:
+                try:
+                    on_event(event)
+                except Exception:  # noqa: BLE001 - progress must not abort Lore
+                    pass
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            process.kill()
+        except OSError:
+            pass
+        process.wait()
+    except OSError as exc:
+        os_error = exc
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait()
+        except OSError:
+            pass
+    finally:
+        try:
+            if process.stdout is not None:
+                process.stdout.close()
+        except OSError:
+            pass
+    stderr_thread.join(timeout=1.0)
+    try:
+        if process.stderr is not None:
+            process.stderr.close()
+    except OSError:
+        pass
+    stdout = "".join(stdout_chunks)
+    stderr = "".join(stderr_chunks)
+    if os_error is not None:
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=-1,
+            stdout=stdout,
+            stderr=stderr or str(os_error),
+        )
+    if timed_out:
+        return CommandResult(
+            argv=tuple(argv),
+            returncode=-1,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=True,
+        )
+    events, parse_errors = parse_json_lines(stdout)
+    return CommandResult(
+        argv=tuple(argv),
+        returncode=process.returncode if process.returncode is not None else -1,
+        stdout=stdout,
+        stderr=stderr,
+        events=events,
+        parse_errors=parse_errors,
+    )
+
+
 def run_lore(
     executable: str,
     args: Sequence[str],
@@ -233,15 +369,28 @@ def run_lore(
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
     json_mode: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> CommandResult:
     """Run one Lore command and capture its structured output.
 
     Subprocesses are never routed through a shell.  A timeout is only used for
     bounded, read-only probes; working-tree mutations have no timeout because
     killing their client can hide an operation that Lore already started.
+
+    When ``on_event`` is given, stdout is read line by line and each parsed
+    NDJSON event is passed to the callback as soon as it arrives, so callers
+    can report live progress while the command is still running.
     """
 
     argv = lore_argv(executable, args, local=local, json_mode=json_mode)
+    if on_event is not None:
+        return _run_lore_streaming(
+            argv,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            on_event=on_event,
+        )
     try:
         options: dict[str, Any] = {
             "cwd": os.fspath(cwd),

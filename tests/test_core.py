@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -103,6 +104,62 @@ class PureCoreTests(unittest.TestCase):
         with self.assertRaises(LoreError) as caught_busy:
             cli.raise_on_failure(busy, "Testing")
         self.assertIn("Lore is busy", caught_busy.exception.summary)
+
+    def test_sync_progress_fraction_prefers_files_then_bytes(self):
+        event = {
+            "tagName": "revisionSyncProgress",
+            "data": {
+                "fileUpdate": 1,
+                "fileUpdateTotal": 4,
+                "fileDelete": 0,
+                "fileDeleteTotal": 0,
+                "bytesUpdate": 0,
+                "bytesUpdateTotal": 0,
+            },
+        }
+        self.assertAlmostEqual(workflows._sync_progress_fraction(event), 0.25)
+
+        event["data"].update(
+            {
+                "fileUpdate": 0,
+                "fileUpdateTotal": 0,
+                "bytesUpdate": 30,
+                "bytesUpdateTotal": 120,
+            }
+        )
+        self.assertAlmostEqual(workflows._sync_progress_fraction(event), 0.25)
+
+        event["data"].update({"bytesUpdate": 0, "bytesUpdateTotal": 0})
+        self.assertIsNone(workflows._sync_progress_fraction(event))
+        self.assertIsNone(
+            workflows._sync_progress_fraction({"tagName": "log", "data": {}})
+        )
+
+    def test_streaming_run_lore_reports_events_before_exit(self):
+        script = (
+            "import time\n"
+            "print('{\"tagName\": \"one\", \"data\": {}}', flush=True)\n"
+            "time.sleep(0.4)\n"
+            "print('{\"tagName\": \"two\", \"data\": {}}', flush=True)\n"
+        )
+        seen: list[tuple[float, str]] = []
+        start = time.monotonic()
+
+        def on_event(event: dict) -> None:
+            seen.append((time.monotonic() - start, event["tagName"]))
+
+        result = cli._run_lore_streaming(
+            [sys.executable, "-c", script],
+            cwd=PROJECT_ROOT,
+            env=None,
+            timeout=None,
+            on_event=on_event,
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual([name for _, name in seen], ["one", "two"])
+        self.assertLess(seen[0][0], elapsed - 0.2)
+        self.assertEqual([event["tagName"] for event in result.events], ["one", "two"])
+        self.assertTrue(result.successful)
 
 
 class ViewHelperTests(unittest.TestCase):
@@ -533,13 +590,19 @@ class LoreWorkflowIntegrationTests(unittest.TestCase):
         self.assertFalse(lib_asset.exists())
         self.assertFalse(lib_other.exists())
 
+        progress_values: list[float] = []
         outcome = workflows.sync_view_for_libraries(
             self.lore,
             str(self.scene),
             ("libs\\asset.blend",),
+            on_progress=progress_values.append,
         )
         self.assertEqual(outcome.added_rules, ("!/libs/asset.blend",))
         self.assertEqual(outcome.revision_number, 2)
+        self.assertTrue(progress_values)
+        self.assertEqual(progress_values, sorted(progress_values))
+        self.assertAlmostEqual(progress_values[-1], 1.0)
+        self.assertTrue(all(0.0 <= value <= 1.0 for value in progress_values))
         self.assertTrue(lib_asset.is_file())
         self.assertEqual(lib_asset.read_text(encoding="utf-8"), "asset library\n")
         self.assertFalse(lib_other.exists())

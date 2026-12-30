@@ -157,6 +157,16 @@ class _LoreModalMixin:
     _lore_workspace: Any = None
     _lore_result: tuple[bool, Any] | None = None
     _lore_label: str = ""
+    # Mutations consume input while they run so the user cannot edit a file
+    # that is about to be reloaded.  Background syncs opt out and pass events
+    # through, keeping Blender interactive while they work.
+    _lore_block_input: bool = True
+    # Operators that stream measurable progress show the native Blender
+    # progress bar (panel widget and cursor progress indicator).
+    _lore_shows_progress: bool = False
+    _lore_progress: float = 0.0
+    _lore_progress_ui: float = -1.0
+    _lore_progress_begun: bool = False
 
     def _start_modal_job(
         self,
@@ -177,6 +187,9 @@ class _LoreModalMixin:
         self._lore_label = label
         self._lore_wm = window_manager
         self._lore_workspace = getattr(context, "workspace", None)
+        self._lore_progress = 0.0
+        self._lore_progress_ui = -1.0
+        self._lore_progress_begun = False
 
         try:
             self._lore_event_timer = window_manager.event_timer_add(
@@ -194,6 +207,8 @@ class _LoreModalMixin:
             )
             self.report({"ERROR"}, iface_("The Lore operation could not be started."))
             return {"CANCELLED"}
+
+        self._begin_native_progress()
 
         def worker() -> None:
             try:
@@ -217,7 +232,66 @@ class _LoreModalMixin:
         runtime.tag_redraw()
         return {"RUNNING_MODAL"}
 
+    def _report_progress(self, fraction: float) -> None:
+        """Record worker-thread progress; the modal timer pushes it to the UI."""
+
+        try:
+            value = float(fraction)
+        except (TypeError, ValueError):
+            return
+        if value != value:  # NaN
+            return
+        value = min(max(value, 0.0), 1.0)
+        if value > self._lore_progress:
+            self._lore_progress = value
+
+    def _begin_native_progress(self) -> None:
+        if not self._lore_shows_progress:
+            return
+        window_manager = self._lore_wm
+        if window_manager is not None:
+            try:
+                window_manager.progress_begin(0.0, 1.0)
+                window_manager.progress_update(0.0)
+                self._lore_progress_begun = True
+            except (AttributeError, ReferenceError, RuntimeError):
+                self._lore_progress_begun = False
+        runtime.set_mutation_progress(0.0)
+
+    def _end_native_progress(self, window_manager) -> None:
+        if self._lore_progress_begun and window_manager is not None:
+            try:
+                window_manager.progress_end()
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+        self._lore_progress_begun = False
+
+    def _update_progress_ui(self) -> None:
+        if not self._lore_shows_progress:
+            return
+        value = self._lore_progress
+        if value <= self._lore_progress_ui:
+            return
+        self._lore_progress_ui = value
+        window_manager = self._lore_wm
+        if self._lore_progress_begun and window_manager is not None:
+            try:
+                window_manager.progress_update(value)
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+        runtime.set_mutation_progress(value)
+        workspace = self._lore_workspace
+        if workspace is not None:
+            try:
+                workspace.status_text_set(
+                    f"Lore: {self._lore_label}... {int(round(value * 100))}%"
+                )
+            except (AttributeError, ReferenceError, RuntimeError):
+                pass
+
     def _remove_modal_timer(self) -> None:
+        window_manager = self._lore_wm
+        self._end_native_progress(window_manager)
         workspace = self._lore_workspace
         self._lore_workspace = None
         if workspace is not None:
@@ -227,7 +301,6 @@ class _LoreModalMixin:
                 pass
 
         timer = self._lore_event_timer
-        window_manager = self._lore_wm
         self._lore_event_timer = None
         self._lore_wm = None
         if timer is not None and window_manager is not None:
@@ -261,10 +334,16 @@ class _LoreModalMixin:
 
     def modal(self, context, event):
         if event.type != "TIMER":
-            # Consume input while a mutating Lore operation is running.  In
-            # particular there is no Escape-to-cancel path: aborting a Lore
-            # client mid-write and then resuming edits would be unsafe.
-            return {"RUNNING_MODAL"}
+            if self._lore_block_input:
+                # Consume input while a mutating Lore operation is running.
+                # In particular there is no Escape-to-cancel path: aborting a
+                # Lore client mid-write and then resuming edits would be
+                # unsafe.
+                return {"RUNNING_MODAL"}
+            # Non-blocking jobs leave Blender usable while the worker runs.
+            return {"PASS_THROUGH"}
+
+        self._update_progress_ui()
 
         if self._lore_result is None:
             if self._lore_queue is None:
@@ -280,6 +359,9 @@ class _LoreModalMixin:
                 return {"RUNNING_MODAL"}
 
         succeeded, value = self._lore_result
+        if succeeded and self._lore_shows_progress:
+            self._lore_progress = 1.0
+            self._update_progress_ui()
         if not succeeded:
             return self._handle_modal_failure(context, value)
         try:
@@ -903,6 +985,10 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
     )
     bl_options = {"REGISTER"}
 
+    # The sync runs in the background without capturing input and reports
+    # Lore's per-file progress to the native Blender progress bar.
+    _lore_block_input = False
+    _lore_shows_progress = True
     _lore_requested_paths: tuple[str, ...] = ()
 
     def invoke(self, context, event):
@@ -1024,7 +1110,12 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         self._lore_requested_paths = missing
 
         def job():
-            return workflows.sync_view_for_libraries(executable, file_path, missing)
+            return workflows.sync_view_for_libraries(
+                executable,
+                file_path,
+                missing,
+                on_progress=self._report_progress,
+            )
 
         return self._start_modal_job(
             context,
@@ -1046,27 +1137,51 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             if root is not None:
                 still_missing = views.paths_missing_on_disk(root, requested)
 
+        unsaved = bool(bpy.data.is_dirty)
+        reload_note = (
+            iface_(
+                "The file was not reloaded because it has unsaved Blender changes. "
+                "Reload it yourself to load the libraries."
+            )
+            if unsaved
+            else ""
+        )
+
         if still_missing:
             summary = iface_(
                 "Synced the Lore view, but {missing} of {total} library link(s) are "
                 "still missing."
             ).format(missing=len(still_missing), total=len(requested))
-            detail = "\n".join(still_missing)
-            detail += "\n" + iface_(
-                "They may not exist on this revision, or Lore left them out."
-            )
-            runtime.set_notice(summary, detail, is_error=True)
+            detail_lines = [
+                "\n".join(still_missing),
+                iface_("They may not exist on this revision, or Lore left them out."),
+            ]
+            if reload_note:
+                detail_lines.append(reload_note)
+            runtime.set_notice(summary, "\n".join(detail_lines), is_error=True)
         else:
             summary = iface_(
                 "Synced the Lore view for {count} missing library link(s)."
             ).format(count=len(requested))
             if outcome.added_rules:
-                detail = iface_("Added view rules:") + "\n" + "\n".join(outcome.added_rules)
+                detail_lines = [
+                    iface_("Added view rules:")
+                    + "\n"
+                    + "\n".join(outcome.added_rules)
+                ]
             else:
-                detail = iface_(
-                    "The missing libraries were already listed in the Lore view."
-                )
-            runtime.set_notice(summary, detail)
+                detail_lines = [
+                    iface_(
+                        "The missing libraries were already listed in the Lore view."
+                    )
+                ]
+            if reload_note:
+                detail_lines.append(reload_note)
+            runtime.set_notice(summary, "\n".join(detail_lines))
+
+        if unsaved:
+            runtime.request_refresh()
+            return {"FINISHED"}
 
         if file_path and os.path.isfile(file_path):
             error = _open_mainfile(file_path)

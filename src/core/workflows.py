@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import tempfile
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from . import cli, models, views
 from .errors import LoreError
@@ -541,10 +541,39 @@ def discard_file(executable: str, blend_file: str) -> DiscardOutcome:
     )
 
 
+def _sync_progress_fraction(event: dict[str, Any]) -> float | None:
+    """Map one Lore sync event to an overall 0..1 progress fraction."""
+
+    if event.get("tagName") != "revisionSyncProgress":
+        return None
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return None
+    try:
+        files_done = int(data.get("fileUpdate") or 0) + int(data.get("fileDelete") or 0)
+        files_total = int(data.get("fileUpdateTotal") or 0) + int(
+            data.get("fileDeleteTotal") or 0
+        )
+    except (TypeError, ValueError):
+        return None
+    if files_total > 0:
+        return min(max(files_done / files_total, 0.0), 1.0)
+    try:
+        bytes_done = float(data.get("bytesUpdate") or 0.0)
+        bytes_total = float(data.get("bytesUpdateTotal") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if bytes_total > 0:
+        return min(max(bytes_done / bytes_total, 0.0), 1.0)
+    return None
+
+
 def sync_view_for_libraries(
     executable: str,
     blend_file: str,
     missing_relative_paths: Sequence[str],
+    *,
+    on_progress: Callable[[float], None] | None = None,
 ) -> SyncViewOutcome:
     """Add missing library paths to the instance view and sync them to disk.
 
@@ -553,6 +582,10 @@ def sync_view_for_libraries(
     filter itself through ``lore sync --view``.  A workspace without a view
     filter is left untouched because it already materializes the whole
     repository.
+
+    ``on_progress`` receives the overall sync completion as a fraction in
+    ``0..1``, updated from Lore's ``revisionSyncProgress`` events while the
+    sync is still running.
     """
 
     paths: list[str] = []
@@ -614,10 +647,18 @@ def sync_view_for_libraries(
         finally:
             handle.close()
 
+        def handle_event(event: dict[str, Any]) -> None:
+            if on_progress is None:
+                return
+            fraction = _sync_progress_fraction(event)
+            if fraction is not None:
+                on_progress(fraction)
+
         result = cli.run_lore(
             executable,
             ["sync", "--view", temp_path],
             cwd=cwd,
+            on_event=handle_event if on_progress is not None else None,
         )
         cli.raise_on_failure(result, view_action())
     finally:

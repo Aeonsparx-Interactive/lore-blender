@@ -141,8 +141,17 @@ class LORE_PT_main(bpy.types.Panel):
                 )
 
         if busy_label:
-            row = layout.row()
-            row.label(text=f"{busy_label}...", icon="INFO")
+            progress = runtime.mutation_progress()
+            if progress is not None:
+                progress_row = layout.row()
+                progress_row.progress(
+                    factor=progress,
+                    type="BAR",
+                    text=f"{busy_label}...",
+                )
+            else:
+                row = layout.row()
+                row.label(text=f"{busy_label}...", icon="INFO")
 
         notice = runtime.current_notice()
         if notice is not None:

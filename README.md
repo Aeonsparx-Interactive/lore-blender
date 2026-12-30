@@ -102,6 +102,14 @@ The panel shows:
 New sessions load status automatically on startup, file load, and file save.
 Use **Refresh Status** after another tool changes the repository.
 
+**Sync View for Missing Libraries** runs in the background while Blender stays
+usable: the panel shows a native progress bar driven by Lore's sync events,
+and the operation can be watched without blocking the viewport. When the sync
+finishes, the current `.blend` is reloaded so the newly materialized libraries
+load. If you make unsaved changes while it runs, the automatic reload is
+skipped and the notice tells you to reload the file yourself, so those edits
+are not discarded.
+
 ### Diff a revision
 
 With a supported BlenDiff add-on enabled, **Diff Revision** opens a revision
