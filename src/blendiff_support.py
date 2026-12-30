@@ -31,6 +31,7 @@ import bpy
 from .core import blendiff as blendiff_core, workflows
 from .core.cli import CREATE_NO_WINDOW
 from .core.errors import LoreError
+from .core.i18n import iface_
 from .core.models import RevisionEntry
 
 #: BlenDiff modules the integration calls.  Their public names are checked
@@ -127,7 +128,9 @@ def _load_api(module_name: str) -> dict[str, Any]:
         for attribute in required_attributes:
             if not hasattr(module, attribute):
                 raise RuntimeError(
-                    f"BlenDiff module {suffix} has no {attribute} attribute"
+                    iface_(
+                        "BlenDiff module {module} has no {attribute} attribute"
+                    ).format(module=suffix, attribute=attribute)
                 )
         loaded[suffix] = module
     _api_cache[module_name] = loaded
@@ -138,10 +141,10 @@ def _detect(candidates: tuple[str, ...]) -> SupportInfo:
     if not candidates:
         return SupportInfo(
             state="missing",
-            message=(
+            message=iface_(
                 "BlenDiff is not installed or enabled. Revision diffing requires "
-                f"BlenDiff {blendiff_core.REQUIRED_VERSION_TEXT}."
-            ),
+                "BlenDiff {version}."
+            ).format(version=blendiff_core.REQUIRED_VERSION_TEXT),
         )
 
     found_versions: list[str] = []
@@ -160,13 +163,17 @@ def _detect(candidates: tuple[str, ...]) -> SupportInfo:
                 raw_version = bl_info.get("version")
         version_text = _version_text(raw_version)
         if not blendiff_core.version_satisfies(raw_version):
-            found_versions.append(version_text or "unknown version")
+            found_versions.append(version_text or iface_("unknown version"))
             continue
 
         module_file = getattr(module, "__file__", "")
         package_dir = os.path.dirname(os.path.abspath(module_file)) if module_file else ""
         if not package_dir or not os.path.isfile(os.path.join(package_dir, "__init__.py")):
-            errors.append(f"{module_name}: BlenDiff package directory could not be located")
+            errors.append(
+                iface_(
+                    "{module}: BlenDiff package directory could not be located"
+                ).format(module=module_name)
+            )
             continue
 
         try:
@@ -180,7 +187,9 @@ def _detect(candidates: tuple[str, ...]) -> SupportInfo:
             version=version_text,
             module_name=module_name,
             package_dir=package_dir,
-            message=f"BlenDiff {version_text} is available.",
+            message=iface_("BlenDiff {version} is available.").format(
+                version=version_text
+            ),
         )
 
     if found_versions:
@@ -188,15 +197,18 @@ def _detect(candidates: tuple[str, ...]) -> SupportInfo:
         return SupportInfo(
             state="unsupported",
             version=version,
-            message=(
-                f"BlenDiff {version} is installed, but this add-on requires "
-                f"BlenDiff {blendiff_core.REQUIRED_VERSION_TEXT}."
+            message=iface_(
+                "BlenDiff {version} is installed, but this add-on requires "
+                "BlenDiff {required}."
+            ).format(
+                version=version,
+                required=blendiff_core.REQUIRED_VERSION_TEXT,
             ),
         )
     detail = "; ".join(errors)
     return SupportInfo(
         state="error",
-        message=f"BlenDiff could not be loaded. {detail}",
+        message=iface_("BlenDiff could not be loaded. {detail}").format(detail=detail),
     )
 
 
@@ -218,7 +230,7 @@ def get_diff_functions(info: SupportInfo | None = None) -> DiffFunctions:
 
     info = info or get_support()
     if not info.ready:
-        raise LoreError("BlenDiff is not available.", info.message)
+        raise LoreError(iface_("BlenDiff is not available."), info.message)
     api = _load_api(info.module_name)
     return DiffFunctions(
         diff_engine_cls=api["diff_engine.diff_engine"].DiffEngine,
@@ -236,7 +248,7 @@ def capture_current_scene() -> dict:
 
     info = get_support()
     if not info.ready:
-        raise LoreError("BlenDiff is not available.", info.message)
+        raise LoreError(iface_("BlenDiff is not available."), info.message)
     api = _load_api(info.module_name)
     try:
         raw = api["extractor.scene_extractor"].SceneExtractor.extract(
@@ -246,7 +258,7 @@ def capture_current_scene() -> dict:
         return api["serializer.scene_serializer"].SceneSerializer().serialize(raw)
     except Exception as exc:  # noqa: BLE001 - BlenDiff extraction failure
         raise LoreError(
-            "The current scene could not be read by BlenDiff.",
+            iface_("The current scene could not be read by BlenDiff."),
             f"{type(exc).__name__}: {exc}",
         ) from exc
 
@@ -350,7 +362,7 @@ def _capture_revision_snapshot(
         completed = subprocess.run(command, **options)
     except OSError as exc:
         raise LoreError(
-            "Blender could not be started to read the selected revision.",
+            iface_("Blender could not be started to read the selected revision."),
             str(exc),
         ) from exc
 
@@ -359,8 +371,14 @@ def _capture_revision_snapshot(
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise LoreError(
-            "The selected revision could not be read by BlenDiff.",
-            (detail[-2000:] if detail else f"Blender exited with code {completed.returncode}."),
+            iface_("The selected revision could not be read by BlenDiff."),
+            (
+                detail[-2000:]
+                if detail
+                else iface_("Blender exited with code {code}.").format(
+                    code=completed.returncode
+                )
+            ),
         )
 
     try:
@@ -368,11 +386,11 @@ def _capture_revision_snapshot(
             snapshot = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
         raise LoreError(
-            "The selected revision produced no BlenDiff snapshot.",
+            iface_("The selected revision produced no BlenDiff snapshot."),
             f"{type(exc).__name__}: {exc}",
         ) from exc
     if not isinstance(snapshot, dict):
-        raise LoreError("BlenDiff returned a malformed revision snapshot.")
+        raise LoreError(iface_("BlenDiff returned a malformed revision snapshot."))
     return snapshot, warnings
 
 
@@ -431,13 +449,15 @@ def diff_against_revision(
         result = functions.diff_to_dict(diff)
     except Exception as exc:  # noqa: BLE001 - BlenDiff diff failure
         raise LoreError(
-            "BlenDiff could not compare the revision with the current scene.",
+            iface_("BlenDiff could not compare the revision with the current scene."),
             f"{type(exc).__name__}: {exc}",
         ) from exc
 
-    snapshot_label = (
-        f"Lore revision #{revision.revision_number} ({revision.short}) "
-        "vs. current scene"
+    snapshot_label = iface_(
+        "Lore revision #{revision} ({short}) vs. current scene"
+    ).format(
+        revision=revision.revision_number,
+        short=revision.short,
     )
     try:
         functions.export_to_file(
@@ -448,7 +468,7 @@ def diff_against_revision(
         )
     except Exception as exc:  # noqa: BLE001 - report write failure
         raise LoreError(
-            "The BlenDiff report could not be written.",
+            iface_("The BlenDiff report could not be written."),
             f"{type(exc).__name__}: {exc}",
         ) from exc
 

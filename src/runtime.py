@@ -13,6 +13,7 @@ import bpy
 from . import blendiff_support
 from .core import cli, workflows
 from .core.errors import LoreError
+from .core.i18n import iface_
 from .core.models import BranchEntry
 from .core.workflows import RefreshBundle
 
@@ -136,7 +137,7 @@ def error_summary(exc: BaseException) -> tuple[str, str]:
     if isinstance(exc, LoreError):
         return exc.summary, exc.detail
     traceback.print_exception(type(exc), exc, exc.__traceback__)
-    return "The operation failed unexpectedly.", f"{type(exc).__name__}: {exc}"
+    return iface_("The operation failed unexpectedly."), f"{type(exc).__name__}: {exc}"
 
 
 def has_work() -> bool:
@@ -149,11 +150,11 @@ def mutation_active() -> bool:
 
 def busy_label() -> str | None:
     if _mutation_busy:
-        return _mutation_label or "Working"
+        return iface_(_mutation_label or "Working")
     if _read_current is not None:
-        return _read_current.label
+        return iface_(_read_current.label)
     if _read_pending:
-        return next(iter(_read_pending.values())).label
+        return iface_(next(iter(_read_pending.values())).label)
     return None
 
 
@@ -304,7 +305,7 @@ def request_refresh() -> None:
         _ReadTask(
             key="status",
             generation=generation,
-            label=workflows.STATUS_ACTION,
+            label=workflows.status_action(),
             func=lambda executable=resolution.path, path=file_path, with_revisions=include_revisions: workflows.refresh_status(
                 executable,
                 path,
@@ -360,7 +361,7 @@ def request_cli_health() -> None:
         _set_health(
             CliHealth(
                 state="missing",
-                message=resolution.error or "Lore CLI was not found.",
+                message=resolution.error or iface_("Lore CLI was not found."),
                 path="",
             )
         )
@@ -380,7 +381,7 @@ def request_cli_health() -> None:
         _ReadTask(
             key="health",
             generation=generation,
-            label="Checking the Lore CLI",
+            label=iface_("Checking the Lore CLI"),
             func=lambda executable=path: cli.probe_version(executable),
             on_success=on_success,
             on_error=on_error,
@@ -414,9 +415,11 @@ def end_mutation() -> None:
 
 def mutation_block_reason() -> str:
     if _mutation_busy:
-        return "A Lore operation is already in progress."
+        return iface_("A Lore operation is already in progress.")
     if _read_current is not None or _read_pending:
-        return "Lore is still reading status or checking the CLI. Try again in a moment."
+        return iface_(
+            "Lore is still reading status or checking the CLI. Try again in a moment."
+        )
     return ""
 
 

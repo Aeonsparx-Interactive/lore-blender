@@ -12,18 +12,24 @@ from bpy.props import BoolProperty, EnumProperty, StringProperty
 
 from . import actions, blendiff_support, runtime
 from .core import blendiff as blendiff_core, models, views, workflows
-from .ui_utils import shorten_middle, wrapped_lines
+from .core.i18n import iface_
+from .ui_utils import draw_wrapped_label, shorten_middle_ui
 
 _NO_BRANCH = "__lore_no_branch__"
 _NO_REVISION = "__lore_no_revision__"
 _MODAL_EVENT_INTERVAL = 0.1
+_DIALOG_WIDTH = 460
+_DIFF_DIALOG_WIDTH = 500
 
 
 def _resolution_or_report(operator, context) -> str | None:
     resolution = runtime.get_resolution()
     if resolution.ok:
         return resolution.path
-    operator.report({"ERROR"}, resolution.error or "The Lore CLI is not available.")
+    operator.report(
+        {"ERROR"},
+        resolution.error or iface_("The Lore CLI is not available."),
+    )
     return None
 
 
@@ -71,18 +77,40 @@ def _has_relative_libraries() -> bool:
     return False
 
 
-def _draw_warning(layout, lines: list[str], *, icon: str = "ERROR") -> None:
-    for index, line in enumerate(lines):
-        row = layout.row()
-        row.alert = True
-        row.label(text=line, icon=icon if index == 0 else "NONE")
+def _draw_warning(
+    layout,
+    context,
+    lines: list[str],
+    *,
+    icon: str = "ERROR",
+    fallback_width: float = 200.0,
+) -> None:
+    draw_wrapped_label(
+        layout,
+        context,
+        "\n".join(lines),
+        icon=icon,
+        alert=True,
+        fallback_width=fallback_width,
+    )
 
 
-def _draw_wrapped_alert(layout, text: str, *, width: int = 56) -> None:
-    for line in wrapped_lines(text, width=width, max_lines=8):
-        row = layout.row()
-        row.alert = True
-        row.label(text=line)
+def _draw_wrapped_alert(
+    layout,
+    context,
+    text: str,
+    *,
+    padding_px: float = 36.0,
+    fallback_width: float = 200.0,
+) -> None:
+    draw_wrapped_label(
+        layout,
+        context,
+        text,
+        padding_px=padding_px,
+        alert=True,
+        fallback_width=fallback_width,
+    )
 
 
 def _close_to_empty() -> str:
@@ -93,7 +121,7 @@ def _close_to_empty() -> str:
     except Exception as exc:  # noqa: BLE001 - Blender operator exceptions
         return str(exc) or type(exc).__name__
     if "FINISHED" not in result:
-        return f"Blender returned {sorted(result)}."
+        return iface_("Blender returned {result}.").format(result=sorted(result))
     return ""
 
 
@@ -105,7 +133,7 @@ def _open_mainfile(file_path: str) -> str:
     except Exception as exc:  # noqa: BLE001 - Blender operator exceptions
         return str(exc) or type(exc).__name__
     if "FINISHED" not in result:
-        return f"Blender returned {sorted(result)}."
+        return iface_("Blender returned {result}.").format(result=sorted(result))
     return ""
 
 
@@ -140,7 +168,7 @@ class _LoreModalMixin:
         window = context.window
         if window_manager is None or window is None:
             runtime.end_mutation()
-            self.report({"ERROR"}, "This operation needs an active Blender window.")
+            self.report({"ERROR"}, iface_("This operation needs an active Blender window."))
             return {"CANCELLED"}
 
         result_queue: queue.Queue = queue.Queue(maxsize=1)
@@ -160,11 +188,11 @@ class _LoreModalMixin:
             self._remove_modal_timer()
             runtime.end_mutation()
             runtime.set_notice(
-                "The Lore operation could not be started.",
+                iface_("The Lore operation could not be started."),
                 str(exc),
                 is_error=True,
             )
-            self.report({"ERROR"}, "The Lore operation could not be started.")
+            self.report({"ERROR"}, iface_("The Lore operation could not be started."))
             return {"CANCELLED"}
 
         def worker() -> None:
@@ -242,7 +270,9 @@ class _LoreModalMixin:
             if self._lore_queue is None:
                 return self._handle_modal_failure(
                     context,
-                    RuntimeError("The Lore worker is no longer available."),
+                    RuntimeError(
+                        iface_("The Lore worker is no longer available.")
+                    ),
                 )
             try:
                 self._lore_result = self._lore_queue.get_nowait()
@@ -275,7 +305,7 @@ class LORE_OT_refresh(bpy.types.Operator):
 
     def execute(self, context):
         if not runtime.get_resolution().ok:
-            self.report({"ERROR"}, "The Lore CLI is not available.")
+            self.report({"ERROR"}, iface_("The Lore CLI is not available."))
             return {"CANCELLED"}
         runtime.request_refresh()
         return {"FINISHED"}
@@ -291,7 +321,10 @@ class LORE_OT_open_preferences(bpy.types.Operator):
         try:
             bpy.ops.preferences.addon_show(module=__package__)
         except (AttributeError, RuntimeError) as exc:
-            self.report({"ERROR"}, f"Could not open the add-on preferences: {exc}")
+            self.report(
+                {"ERROR"},
+                iface_("Could not open the add-on preferences: {error}").format(error=exc),
+            )
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -305,7 +338,7 @@ class LORE_OT_use_path(bpy.types.Operator):
     def execute(self, context):
         addon = context.preferences.addons.get(__package__)
         if addon is None:
-            self.report({"ERROR"}, "The add-on preferences are not available.")
+            self.report({"ERROR"}, iface_("The add-on preferences are not available."))
             return {"CANCELLED"}
         addon.preferences.lore_binary = ""
         return {"FINISHED"}
@@ -336,7 +369,7 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -353,31 +386,41 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, availability.reason)
             return {"CANCELLED"}
 
-        self.message = f"Update {os.path.basename(bpy.data.filepath)}"
+        self.message = iface_("Update {file}").format(
+            file=os.path.basename(bpy.data.filepath)
+        )
         return context.window_manager.invoke_props_dialog(
             self,
-            width=460,
-            title="Save & Commit",
-            confirm_text="Save & Commit",
+            width=_DIALOG_WIDTH,
+            title=iface_("Save & Commit"),
+            confirm_text=iface_("Save & Commit"),
         )
 
     def draw(self, context):
         layout = self.layout
         layout.label(
-            text=shorten_middle(os.path.basename(bpy.data.filepath), 54),
+            text=shorten_middle_ui(
+                os.path.basename(bpy.data.filepath),
+                context,
+                fallback_width=_DIALOG_WIDTH,
+            ),
             icon="FILE_BLEND",
         )
         layout.prop(self, "message")
         layout.separator()
         _draw_wrapped_alert(
             layout,
-            "The current .blend is saved first. Only this file may be staged for the "
-            "commit; other staged files block it. The commit stays local.",
+            context,
+            iface_(
+                "The current .blend is saved first. Only this file may be staged for the "
+                "commit; other staged files block it. The commit stays local."
+            ),
+            fallback_width=_DIALOG_WIDTH,
         )
 
     def execute(self, context):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -385,7 +428,7 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
 
         message = self.message.strip()
         if not message:
-            self.report({"ERROR"}, "Enter a commit message.")
+            self.report({"ERROR"}, iface_("Enter a commit message."))
             return {"CANCELLED"}
 
         unsaved, file_exists = _state_for_availability()
@@ -399,8 +442,14 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, availability.reason)
             return {"CANCELLED"}
 
-        if runtime.mutation_active() or not runtime.begin_mutation("Saving and committing the current file"):
-            self.report({"ERROR"}, runtime.mutation_block_reason() or "Another Lore operation is in progress.")
+        if runtime.mutation_active() or not runtime.begin_mutation(
+            iface_("Saving and committing the current file")
+        ):
+            self.report(
+                {"ERROR"},
+                runtime.mutation_block_reason()
+                or iface_("Another Lore operation is in progress."),
+            )
             return {"CANCELLED"}
 
         runtime.clear_notice()
@@ -413,14 +462,18 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
                 result = bpy.ops.wm.save_mainfile()
             except RuntimeError as exc:
                 runtime.end_mutation()
-                runtime.set_notice("Could not save the current .blend.", str(exc), is_error=True)
-                self.report({"ERROR"}, "Could not save the current .blend.")
+                runtime.set_notice(
+                    iface_("Could not save the current .blend."),
+                    str(exc),
+                    is_error=True,
+                )
+                self.report({"ERROR"}, iface_("Could not save the current .blend."))
                 runtime.request_refresh()
                 return {"CANCELLED"}
             if "FINISHED" not in result:
                 runtime.end_mutation()
                 runtime.set_notice(
-                    "Saving the current .blend was cancelled.",
+                    iface_("Saving the current .blend was cancelled."),
                     is_error=True,
                 )
                 runtime.request_refresh()
@@ -431,11 +484,11 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
         if not resolution.ok:
             runtime.end_mutation()
             runtime.set_notice(
-                resolution.error or "The Lore CLI is not available.",
+                resolution.error or iface_("The Lore CLI is not available."),
                 is_error=True,
             )
             runtime.request_refresh()
-            self.report({"ERROR"}, "The Lore CLI is not available.")
+            self.report({"ERROR"}, iface_("The Lore CLI is not available."))
             return {"CANCELLED"}
         executable = resolution.path
         assert executable is not None
@@ -443,15 +496,25 @@ class LORE_OT_commit(_LoreModalMixin, bpy.types.Operator):
         def job():
             return workflows.commit_file(executable, file_path, message)
 
-        return self._start_modal_job(context, "Saving and committing the current file", job)
+        return self._start_modal_job(
+            context,
+            iface_("Saving and committing the current file"),
+            job,
+        )
 
     def _handle_modal_success(self, context, outcome):
         file_name = os.path.basename(bpy.data.filepath)
         self._remove_modal_timer()
         runtime.end_mutation()
         runtime.set_notice(
-            f"Committed {file_name} to {outcome.branch_name} at revision #{outcome.revision_number}.",
-            "The commit is local; it has not been pushed.",
+            iface_(
+                "Committed {file} to {branch} at revision #{revision}."
+            ).format(
+                file=file_name,
+                branch=outcome.branch_name,
+                revision=outcome.revision_number,
+            ),
+            iface_("The commit is local; it has not been pushed."),
         )
         runtime.request_refresh()
         return {"FINISHED"}
@@ -463,13 +526,19 @@ def _branch_options(self, context):
         (
             branch.name,
             branch.name,
-            "Switch to this local branch",
+            iface_("Switch to this local branch"),
         )
         for branch in branches
         if not branch.is_current and not branch.archived
     ]
     if not items:
-        items.append((_NO_BRANCH, "No other local branch", "The branch list has no alternate"))
+        items.append(
+            (
+                _NO_BRANCH,
+                iface_("No other local branch"),
+                iface_("The branch list has no alternate"),
+            )
+        )
     return items
 
 
@@ -487,7 +556,7 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         if _resolution_or_report(self, context) is None:
             return {"CANCELLED"}
@@ -505,7 +574,10 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
 
         branches = [branch for branch in runtime.branches_for_picker() if not branch.is_current]
         if not branches:
-            self.report({"ERROR"}, "There is no other local branch to switch to.")
+            self.report(
+                {"ERROR"},
+                iface_("There is no other local branch to switch to."),
+            )
             return {"CANCELLED"}
         names = {branch.name for branch in branches}
         if self.branch not in names:
@@ -513,29 +585,44 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
 
         return context.window_manager.invoke_props_dialog(
             self,
-            width=460,
-            title="Change Branch",
-            confirm_text="Switch Branch",
+            width=_DIALOG_WIDTH,
+            title=iface_("Change Branch"),
+            confirm_text=iface_("Switch Branch"),
         )
 
     def draw(self, context):
         layout = self.layout
         bundle = runtime.current_bundle()
-        current = bundle.snapshot.repo.branch_name if bundle is not None else "(unknown)"
-        layout.label(text=f"Current branch: {current}")
+        current = (
+            bundle.snapshot.repo.branch_name
+            if bundle is not None
+            else iface_("(unknown)")
+        )
+        layout.label(
+            text=iface_("Current branch: {branch}").format(branch=current)
+        )
         layout.prop(self, "branch")
         layout.separator()
         _draw_wrapped_alert(
             layout,
-            "Only local branches are listed. Lore can synchronize the target branch from "
-            "its remote. The current .blend is reloaded from the target branch; the current "
-            "file must have no unsaved or uncommitted changes.",
+            context,
+            iface_(
+                "Only local branches are listed. Lore can synchronize the target branch "
+                "from its remote. The current .blend is reloaded from the target branch; "
+                "the current file must have no unsaved or uncommitted changes."
+            ),
+            fallback_width=_DIALOG_WIDTH,
         )
-        layout.label(text="If this .blend is absent on the target branch, it closes.")
+        draw_wrapped_label(
+            layout,
+            context,
+            iface_("If this .blend is absent on the target branch, it closes."),
+            fallback_width=_DIALOG_WIDTH,
+        )
 
     def execute(self, context):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -553,7 +640,7 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
             return {"CANCELLED"}
 
         if self.branch == _NO_BRANCH:
-            self.report({"ERROR"}, "Choose a branch to switch to.")
+            self.report({"ERROR"}, iface_("Choose a branch to switch to."))
             return {"CANCELLED"}
         available_names = {
             branch.name
@@ -563,12 +650,21 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
         if self.branch not in available_names:
             self.report(
                 {"ERROR"},
-                "That branch is no longer in the local branch list. Refresh and try again.",
+                iface_(
+                    "That branch is no longer in the local branch list. Refresh and try "
+                    "again."
+                ),
             )
             return {"CANCELLED"}
 
-        if runtime.mutation_active() or not runtime.begin_mutation("Switching branches"):
-            self.report({"ERROR"}, runtime.mutation_block_reason() or "Another Lore operation is in progress.")
+        if runtime.mutation_active() or not runtime.begin_mutation(
+            iface_("Switching branches")
+        ):
+            self.report(
+                {"ERROR"},
+                runtime.mutation_block_reason()
+                or iface_("Another Lore operation is in progress."),
+            )
             return {"CANCELLED"}
         runtime.clear_notice()
 
@@ -578,21 +674,28 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
         def job():
             return workflows.switch_branch(executable, file_path, branch_name)
 
-        return self._start_modal_job(context, f"Switching to {branch_name}", job)
+        return self._start_modal_job(
+            context,
+            iface_("Switching to {branch}").format(branch=branch_name),
+            job,
+        )
 
     def _handle_modal_success(self, context, outcome):
         self._remove_modal_timer()
         runtime.end_mutation()
 
         file_path = bpy.data.filepath
-        file_name = os.path.basename(file_path) if file_path else "the .blend"
+        file_name = os.path.basename(file_path) if file_path else iface_("the .blend")
         branch_name = outcome.branch_name
 
         if file_path and os.path.isfile(file_path):
             # This notice is placed before the load so it survives Blender
             # cancelling this modal operator while opening another file.
             runtime.set_notice(
-                f"Switched to {branch_name} and reloaded {file_name}.",
+                iface_("Switched to {branch} and reloaded {file}.").format(
+                    branch=branch_name,
+                    file=file_name,
+                ),
             )
             error = _open_mainfile(file_path)
             if not error:
@@ -600,11 +703,19 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
                 return {"FINISHED"}
 
             close_error = _close_to_empty()
-            detail = f"{error}\nThe old branch's file was closed so it cannot be saved over the new branch by accident."
+            detail = iface_(
+                "{error}\nThe old branch's file was closed so it cannot be saved over "
+                "the new branch by accident."
+            ).format(error=error)
             if close_error:
-                detail += f"\nCould not close to an empty session: {close_error}"
+                detail += "\n" + iface_(
+                    "Could not close to an empty session: {error}"
+                ).format(error=close_error)
             runtime.set_notice(
-                f"Switched to {branch_name}, but {file_name} could not be reloaded.",
+                iface_("Switched to {branch}, but {file} could not be reloaded.").format(
+                    branch=branch_name,
+                    file=file_name,
+                ),
                 detail,
                 is_error=True,
             )
@@ -612,15 +723,26 @@ class LORE_OT_switch_branch(_LoreModalMixin, bpy.types.Operator):
             return {"FINISHED"}
 
         runtime.set_notice(
-            f"Switched to {branch_name}, but {file_name} is not present on that branch.",
-            "Blender was closed to an empty session. Switch back to reopen the file from its branch.",
+            iface_("Switched to {branch}, but {file} is not present on that branch.").format(
+                branch=branch_name,
+                file=file_name,
+            ),
+            iface_(
+                "Blender was closed to an empty session. Switch back to reopen the file "
+                "from its branch."
+            ),
             is_error=True,
         )
         error = _close_to_empty()
         if error:
             runtime.set_notice(
-                f"Switched to {branch_name}, but {file_name} is not present on that branch.",
-                f"The file could not be opened, and Blender could not close the old session: {error}",
+                iface_(
+                    "Switched to {branch}, but {file} is not present on that branch."
+                ).format(branch=branch_name, file=file_name),
+                iface_(
+                    "The file could not be opened, and Blender could not close the old "
+                    "session: {error}"
+                ).format(error=error),
                 is_error=True,
             )
         runtime.request_refresh()
@@ -635,7 +757,7 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         if _resolution_or_report(self, context) is None:
             return {"CANCELLED"}
@@ -652,29 +774,39 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
 
         return context.window_manager.invoke_props_dialog(
             self,
-            width=460,
-            title="Discard Local Changes",
-            confirm_text="Discard & Reload",
+            width=_DIALOG_WIDTH,
+            title=iface_("Discard Local Changes"),
+            confirm_text=iface_("Discard & Reload"),
         )
 
     def draw(self, context):
         layout = self.layout
         file_name = os.path.basename(bpy.data.filepath)
-        layout.label(text=shorten_middle(file_name, 54), icon="FILE_BLEND")
+        layout.label(
+            text=shorten_middle_ui(
+                file_name,
+                context,
+                fallback_width=_DIALOG_WIDTH,
+            ),
+            icon="FILE_BLEND",
+        )
 
         lines = [
-            "Any staged or uncommitted Lore changes to this file are permanently discarded.",
-            "The .blend is reloaded from the current branch's committed revision.",
+            iface_(
+                "Any staged or uncommitted Lore changes to this file are permanently "
+                "discarded."
+            ),
+            iface_("The .blend is reloaded from the current branch's committed revision."),
         ]
         if bpy.data.is_dirty:
-            lines.append("Unsaved Blender changes will also be lost.")
-        lines.append("This cannot be undone.")
+            lines.append(iface_("Unsaved Blender changes will also be lost."))
+        lines.append(iface_("This cannot be undone."))
         layout.separator()
-        _draw_warning(layout, lines)
+        _draw_warning(layout, context, lines, fallback_width=_DIALOG_WIDTH)
 
     def execute(self, context):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -690,8 +822,14 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, availability.reason)
             return {"CANCELLED"}
 
-        if runtime.mutation_active() or not runtime.begin_mutation("Discarding local changes"):
-            self.report({"ERROR"}, runtime.mutation_block_reason() or "Another Lore operation is in progress.")
+        if runtime.mutation_active() or not runtime.begin_mutation(
+            iface_("Discarding local changes")
+        ):
+            self.report(
+                {"ERROR"},
+                runtime.mutation_block_reason()
+                or iface_("Another Lore operation is in progress."),
+            )
             return {"CANCELLED"}
         runtime.clear_notice()
 
@@ -700,20 +838,28 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
         def job():
             return workflows.discard_file(executable, file_path)
 
-        return self._start_modal_job(context, "Restoring the file from Lore", job)
+        return self._start_modal_job(
+            context,
+            iface_("Restoring the file from Lore"),
+            job,
+        )
 
     def _handle_modal_success(self, context, outcome):
         self._remove_modal_timer()
         runtime.end_mutation()
 
         file_path = bpy.data.filepath
-        file_name = os.path.basename(file_path) if file_path else "the .blend"
+        file_name = os.path.basename(file_path) if file_path else iface_("the .blend")
         if outcome.reset_ran:
-            summary = f"Restored {file_name} from the current branch revision."
+            summary = iface_("Restored {file} from the current branch revision.").format(
+                file=file_name
+            )
         else:
-            summary = f"Reloaded {file_name}; no Lore changes were present."
+            summary = iface_("Reloaded {file}; no Lore changes were present.").format(
+                file=file_name
+            )
         if bpy.data.is_dirty:
-            summary += " Unsaved Blender changes were discarded."
+            summary += " " + iface_("Unsaved Blender changes were discarded.")
 
         runtime.set_notice(summary)
 
@@ -725,9 +871,13 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
             close_error = _close_to_empty()
             detail = error
             if close_error:
-                detail += f"\nCould not close to an empty session: {close_error}"
+                detail += "\n" + iface_(
+                    "Could not close to an empty session: {error}"
+                ).format(error=close_error)
             runtime.set_notice(
-                f"Restored {file_name} on disk, but Blender could not reload it.",
+                iface_(
+                    "Restored {file} on disk, but Blender could not reload it."
+                ).format(file=file_name),
                 detail,
                 is_error=True,
             )
@@ -735,7 +885,9 @@ class LORE_OT_discard(_LoreModalMixin, bpy.types.Operator):
             return {"FINISHED"}
 
         runtime.set_notice(
-            f"{file_name} was restored, but it could not be found on disk to reload.",
+            iface_(
+                "{file} was restored, but it could not be found on disk to reload."
+            ).format(file=file_name),
             is_error=True,
         )
         runtime.request_refresh()
@@ -755,7 +907,7 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         if _resolution_or_report(self, context) is None:
             return {"CANCELLED"}
@@ -773,42 +925,66 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
 
         if not _missing_library_paths():
             runtime.set_notice(
-                "No missing linked libraries to add to the Lore view.",
-                "Every relative linked library is already on disk.",
+                iface_("No missing linked libraries to add to the Lore view."),
+                iface_("Every relative linked library is already on disk."),
             )
             return {"FINISHED"}
 
         return context.window_manager.invoke_props_dialog(
             self,
-            width=460,
-            title="Sync View for Missing Libraries",
-            confirm_text="Sync View",
+            width=_DIALOG_WIDTH,
+            title=iface_("Sync View for Missing Libraries"),
+            confirm_text=iface_("Sync View"),
         )
 
     def draw(self, context):
         layout = self.layout
         file_name = os.path.basename(bpy.data.filepath)
-        layout.label(text=shorten_middle(file_name, 54), icon="FILE_BLEND")
+        layout.label(
+            text=shorten_middle_ui(
+                file_name,
+                context,
+                fallback_width=_DIALOG_WIDTH,
+            ),
+            icon="FILE_BLEND",
+        )
 
         missing = _missing_library_paths()
         box = layout.box()
-        box.label(text=f"Missing linked libraries: {len(missing)}", icon="LINKED")
+        box.label(
+            text=iface_("Missing linked libraries: {count}").format(count=len(missing)),
+            icon="LINKED",
+        )
         for relative_path in missing[:6]:
-            box.label(text=shorten_middle(relative_path, 54), icon="NONE")
+            box.label(
+                text=shorten_middle_ui(
+                    relative_path,
+                    context,
+                    padding_px=48.0,
+                    fallback_width=_DIALOG_WIDTH,
+                ),
+                icon="NONE",
+            )
         if len(missing) > 6:
-            box.label(text=f"... and {len(missing) - 6} more")
+            box.label(
+                text=iface_("... and {count} more").format(count=len(missing) - 6)
+            )
 
         layout.separator()
         _draw_wrapped_alert(
             layout,
-            "These relative library paths are added to the existing Lore view, then Lore "
-            "syncs the workspace to the branch's latest revision. Absolute library links "
-            "are ignored. The current .blend is reloaded after the sync.",
+            context,
+            iface_(
+                "These relative library paths are added to the existing Lore view, then "
+                "Lore syncs the workspace to the branch's latest revision. Absolute "
+                "library links are ignored. The current .blend is reloaded after the sync."
+            ),
+            fallback_width=_DIALOG_WIDTH,
         )
 
     def execute(self, context):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -828,13 +1004,19 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         missing = _missing_library_paths()
         if not missing:
             runtime.set_notice(
-                "No missing linked libraries to add to the Lore view.",
-                "Every relative linked library is already on disk.",
+                iface_("No missing linked libraries to add to the Lore view."),
+                iface_("Every relative linked library is already on disk."),
             )
             return {"FINISHED"}
 
-        if runtime.mutation_active() or not runtime.begin_mutation("Synchronizing the Lore view"):
-            self.report({"ERROR"}, runtime.mutation_block_reason() or "Another Lore operation is in progress.")
+        if runtime.mutation_active() or not runtime.begin_mutation(
+            iface_("Synchronizing the Lore view")
+        ):
+            self.report(
+                {"ERROR"},
+                runtime.mutation_block_reason()
+                or iface_("Another Lore operation is in progress."),
+            )
             return {"CANCELLED"}
         runtime.clear_notice()
 
@@ -844,14 +1026,18 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
         def job():
             return workflows.sync_view_for_libraries(executable, file_path, missing)
 
-        return self._start_modal_job(context, "Synchronizing the Lore view", job)
+        return self._start_modal_job(
+            context,
+            iface_("Synchronizing the Lore view"),
+            job,
+        )
 
     def _handle_modal_success(self, context, outcome):
         self._remove_modal_timer()
         runtime.end_mutation()
 
         file_path = bpy.data.filepath
-        file_name = os.path.basename(file_path) if file_path else "the .blend"
+        file_name = os.path.basename(file_path) if file_path else iface_("the .blend")
         requested = self._lore_requested_paths
 
         still_missing: tuple[str, ...] = ()
@@ -861,19 +1047,25 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
                 still_missing = views.paths_missing_on_disk(root, requested)
 
         if still_missing:
-            summary = (
-                f"Synced the Lore view, but {len(still_missing)} of {len(requested)} "
-                "library link(s) are still missing."
-            )
+            summary = iface_(
+                "Synced the Lore view, but {missing} of {total} library link(s) are "
+                "still missing."
+            ).format(missing=len(still_missing), total=len(requested))
             detail = "\n".join(still_missing)
-            detail += "\nThey may not exist on this revision, or Lore left them out."
+            detail += "\n" + iface_(
+                "They may not exist on this revision, or Lore left them out."
+            )
             runtime.set_notice(summary, detail, is_error=True)
         else:
-            summary = f"Synced the Lore view for {len(requested)} missing library link(s)."
+            summary = iface_(
+                "Synced the Lore view for {count} missing library link(s)."
+            ).format(count=len(requested))
             if outcome.added_rules:
-                detail = "Added view rules:\n" + "\n".join(outcome.added_rules)
+                detail = iface_("Added view rules:") + "\n" + "\n".join(outcome.added_rules)
             else:
-                detail = "The missing libraries were already listed in the Lore view."
+                detail = iface_(
+                    "The missing libraries were already listed in the Lore view."
+                )
             runtime.set_notice(summary, detail)
 
         if file_path and os.path.isfile(file_path):
@@ -884,9 +1076,13 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             close_error = _close_to_empty()
             reload_detail = error
             if close_error:
-                reload_detail += f"\nCould not close to an empty session: {close_error}"
+                reload_detail += "\n" + iface_(
+                    "Could not close to an empty session: {error}"
+                ).format(error=close_error)
             runtime.set_notice(
-                f"Synced the Lore view, but {file_name} could not be reloaded.",
+                iface_(
+                    "Synced the Lore view, but {file} could not be reloaded."
+                ).format(file=file_name),
                 reload_detail,
                 is_error=True,
             )
@@ -894,15 +1090,25 @@ class LORE_OT_sync_view(_LoreModalMixin, bpy.types.Operator):
             return {"FINISHED"}
 
         runtime.set_notice(
-            f"Synced the Lore view, but {file_name} is not present on disk.",
-            "Blender was closed to an empty session. Switch back or reopen the file from Lore.",
+            iface_("Synced the Lore view, but {file} is not present on disk.").format(
+                file=file_name
+            ),
+            iface_(
+                "Blender was closed to an empty session. Switch back or reopen the file "
+                "from Lore."
+            ),
             is_error=True,
         )
         error = _close_to_empty()
         if error:
             runtime.set_notice(
-                f"Synced the Lore view, but {file_name} is not present on disk.",
-                f"The file could not be opened, and Blender could not close the old session: {error}",
+                iface_(
+                    "Synced the Lore view, but {file} is not present on disk."
+                ).format(file=file_name),
+                iface_(
+                    "The file could not be opened, and Blender could not close the old "
+                    "session: {error}"
+                ).format(error=error),
                 is_error=True,
             )
         runtime.request_refresh()
@@ -916,7 +1122,7 @@ def _revision_options(self, context):
         (
             str(revision.revision_number),
             revision.label(),
-            revision.message or revision.action or "Lore revision",
+            revision.message or revision.action or iface_("Lore revision"),
         )
         for revision in revisions
     ]
@@ -924,8 +1130,8 @@ def _revision_options(self, context):
         items.append(
             (
                 _NO_REVISION,
-                "No committed revisions",
-                "No revision history for this file",
+                iface_("No committed revisions"),
+                iface_("No revision history for this file"),
             )
         )
     return items
@@ -976,7 +1182,7 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
 
     def invoke(self, context, event):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         if _resolution_or_report(self, context) is None:
             return {"CANCELLED"}
@@ -989,53 +1195,77 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
         bundle = runtime.current_bundle()
         revisions = bundle.revisions if bundle is not None else ()
         if not revisions:
-            self.report({"ERROR"}, "This .blend has no committed Lore revisions to diff.")
+            self.report(
+                {"ERROR"},
+                iface_("This .blend has no committed Lore revisions to diff."),
+            )
             return {"CANCELLED"}
         if not any(str(item.revision_number) == self.revision for item in revisions):
             self.revision = str(revisions[0].revision_number)
 
         return context.window_manager.invoke_props_dialog(
             self,
-            width=500,
-            title="Diff Revision",
-            confirm_text="Diff",
+            width=_DIFF_DIALOG_WIDTH,
+            title=iface_("Diff Revision"),
+            confirm_text=iface_("Diff"),
         )
 
     def draw(self, context):
         layout = self.layout
         layout.label(
-            text=shorten_middle(os.path.basename(bpy.data.filepath), 54),
+            text=shorten_middle_ui(
+                os.path.basename(bpy.data.filepath),
+                context,
+                fallback_width=_DIFF_DIALOG_WIDTH,
+            ),
             icon="FILE_BLEND",
         )
         layout.prop(self, "revision")
         entry = self._selected_revision()
         if entry is not None:
-            detail = entry.message or entry.action or "Lore revision"
-            layout.label(text=shorten_middle(detail, 58), icon="INFO")
+            detail = entry.message or entry.action or iface_("Lore revision")
+            draw_wrapped_label(
+                layout,
+                context,
+                detail,
+                icon="INFO",
+                fallback_width=_DIFF_DIALOG_WIDTH,
+            )
         layout.prop(self, "open_report")
         layout.separator()
 
         support = blendiff_support.get_support()
         lines = [
-            "The selected revision is compared with the current Blender scene, "
-            "including unsaved changes.",
+            iface_(
+                "The selected revision is compared with the current Blender scene, "
+                "including unsaved changes."
+            ),
         ]
         if support.version:
             lines.append(
-                f"BlenDiff {support.version} writes an HTML report outside the Lore "
-                "working tree."
+                iface_(
+                    "BlenDiff {version} writes an HTML report outside the Lore working "
+                    "tree."
+                ).format(version=support.version)
             )
         if _has_relative_libraries():
             lines.append(
-                "Relative linked libraries are loaded from the current working copy, "
-                "not from the selected revision."
+                iface_(
+                    "Relative linked libraries are loaded from the current working copy, "
+                    "not from the selected revision."
+                )
             )
-        for index, text in enumerate(wrapped_lines("\n".join(lines), width=58, max_lines=7)):
-            layout.label(text=text, icon="INFO" if index == 0 else "NONE")
+        draw_wrapped_label(
+            layout,
+            context,
+            "\n".join(lines),
+            icon="INFO",
+            fallback_width=_DIFF_DIALOG_WIDTH,
+        )
 
     def execute(self, context):
         if not bpy.data.filepath:
-            self.report({"ERROR"}, "Save the .blend inside a Lore workspace first.")
+            self.report({"ERROR"}, iface_("Save the .blend inside a Lore workspace first."))
             return {"CANCELLED"}
         executable = _resolution_or_report(self, context)
         if executable is None:
@@ -1054,7 +1284,7 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
 
         revision = self._selected_revision()
         if revision is None:
-            self.report({"ERROR"}, "Choose a Lore revision to diff.")
+            self.report({"ERROR"}, iface_("Choose a Lore revision to diff."))
             return {"CANCELLED"}
 
         file_path = bpy.data.filepath
@@ -1067,10 +1297,13 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
             self.report({"ERROR"}, summary)
             return {"CANCELLED"}
 
-        if runtime.mutation_active() or not runtime.begin_mutation("Diffing a revision"):
+        if runtime.mutation_active() or not runtime.begin_mutation(
+            iface_("Diffing a revision")
+        ):
             self.report(
                 {"ERROR"},
-                runtime.mutation_block_reason() or "Another Lore operation is in progress.",
+                runtime.mutation_block_reason()
+                or iface_("Another Lore operation is in progress."),
             )
             return {"CANCELLED"}
         runtime.clear_notice()
@@ -1096,7 +1329,9 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
 
         return self._start_modal_job(
             context,
-            f"Diffing revision #{revision.revision_number}",
+            iface_("Diffing revision #{revision}").format(
+                revision=revision.revision_number
+            ),
             job,
         )
 
@@ -1105,27 +1340,42 @@ class LORE_OT_diff_revision(_LoreModalMixin, bpy.types.Operator):
         runtime.end_mutation()
 
         if outcome.has_changes:
-            summary = (
-                f"Diff revision #{outcome.revision_number} ({outcome.revision_short}) "
-                f"vs current scene: {outcome.summary}"
+            summary = iface_(
+                "Diff revision #{number} ({short}) vs current scene: {summary}"
+            ).format(
+                number=outcome.revision_number,
+                short=outcome.revision_short,
+                summary=outcome.summary,
             )
         else:
-            summary = (
-                f"Revision #{outcome.revision_number} ({outcome.revision_short}) "
-                "matches the current scene."
+            summary = iface_(
+                "Revision #{number} ({short}) matches the current scene."
+            ).format(
+                number=outcome.revision_number,
+                short=outcome.revision_short,
             )
-        detail_lines = [f"HTML report: {outcome.report_path}"]
+        detail_lines = [
+            iface_("HTML report: {path}").format(path=outcome.report_path)
+        ]
         if outcome.warnings:
             detail_lines.append(
-                "Blender reported missing linked data while reading the revision."
+                iface_(
+                    "Blender reported missing linked data while reading the revision."
+                )
             )
         if self._lore_open_report:
             try:
                 result = bpy.ops.wm.path_open(filepath=outcome.report_path)
                 if "FINISHED" not in result:
-                    detail_lines.append("The HTML report could not be opened automatically.")
+                    detail_lines.append(
+                        iface_("The HTML report could not be opened automatically.")
+                    )
             except Exception as exc:  # noqa: BLE001 - opening the browser is optional
-                detail_lines.append(f"The HTML report could not be opened: {exc}")
+                detail_lines.append(
+                    iface_("The HTML report could not be opened: {error}").format(
+                        error=exc
+                    )
+                )
 
         runtime.set_notice(summary, "\n".join(detail_lines))
         runtime.request_refresh()

@@ -6,7 +6,8 @@ import bpy
 from bpy.props import StringProperty
 
 from . import runtime
-from .ui_utils import wrapped_lines
+from .core.i18n import iface_
+from .ui_utils import draw_wrapped_label
 
 
 def _on_binary_changed(self, context):
@@ -42,58 +43,85 @@ class LoreForBlenderPreferences(bpy.types.AddonPreferences):
             box = layout.box()
             box.alert = True
             heading = (
-                "The configured Lore executable cannot be used."
+                iface_("The configured Lore executable cannot be used.")
                 if resolution.source == "preference"
-                else "Lore CLI was not found."
+                else iface_("Lore CLI was not found.")
             )
             icon = "ERROR" if resolution.source == "preference" else "INFO"
-            for index, line in enumerate(wrapped_lines(heading, width=78)):
-                row = box.row()
-                row.alert = True
-                row.label(text=line, icon=icon if index == 0 else "NONE")
-            for line in wrapped_lines(resolution.error or "", width=78):
-                row = box.row()
-                row.alert = True
-                row.label(text=line)
-            layout.label(
-                text="Install Lore, add lore to PATH, or select the executable above.",
+            draw_wrapped_label(
+                box,
+                context,
+                heading,
+                icon=icon,
+                alert=True,
+            )
+            if resolution.error:
+                draw_wrapped_label(
+                    box,
+                    context,
+                    resolution.error,
+                    alert=True,
+                )
+            draw_wrapped_label(
+                layout,
+                context,
+                iface_("Install Lore, add Lore to PATH, or select the executable above."),
                 icon="INFO",
             )
         else:
             box = layout.box()
-            row = box.row()
-            row.label(text="Resolved executable:", icon="CHECKMARK")
-            for line in wrapped_lines(resolution.path or "", width=78):
-                row = box.row()
-                row.label(text="  " + line)
+            draw_wrapped_label(
+                box,
+                context,
+                iface_("Resolved executable:"),
+                icon="CHECKMARK",
+                padding_px=44.0,
+            )
+            if resolution.path:
+                draw_wrapped_label(
+                    box,
+                    context,
+                    "  " + resolution.path,
+                    padding_px=30.0,
+                )
 
             health = runtime.get_health()
             if health.state == "ready":
                 row = box.row()
-                row.label(text="Version:", icon="INFO")
+                row.label(text=iface_("Version:"), icon="INFO")
                 row.label(text=health.version)
             elif health.state == "checking":
-                box.row().label(text="Checking the Lore CLI...", icon="INFO")
+                draw_wrapped_label(
+                    box,
+                    context,
+                    iface_("Checking the Lore CLI..."),
+                    icon="INFO",
+                )
             elif health.state == "error":
-                box.row().label(text="The Lore CLI failed its test.", icon="ERROR")
-                for line in wrapped_lines(health.message, width=78):
-                    row = box.row()
-                    row.alert = True
-                    row.label(text=line)
-                for line in wrapped_lines(health.detail, width=78, max_lines=4):
-                    row = box.row()
-                    row.alert = True
-                    row.label(text=line)
+                draw_wrapped_label(
+                    box,
+                    context,
+                    iface_("The Lore CLI failed its test."),
+                    icon="ERROR",
+                    alert=True,
+                )
+                if health.message:
+                    draw_wrapped_label(box, context, health.message, alert=True)
+                if health.detail:
+                    draw_wrapped_label(box, context, health.detail, alert=True)
 
         layout.separator()
-        info = (
-            "Leave the path empty to use lore from PATH. The add-on hands commands to "
-            "the installed Lore CLI unchanged and inherits Blender's environment, so "
-            "Lore's own authentication and background-service settings still apply. "
-            "The add-on does not start or stop the Lore service."
+        draw_wrapped_label(
+            layout,
+            context,
+            iface_(
+                "Leave the path empty to use lore from PATH. The add-on hands commands "
+                "to the installed Lore CLI unchanged and inherits Blender's environment, "
+                "so Lore's own authentication and background-service settings still "
+                "apply. The add-on does not start or stop the Lore service."
+            ),
+            icon="INFO",
         )
-        for index, line in enumerate(wrapped_lines(info, width=78, max_lines=6)):
-            layout.label(text=line, icon="INFO" if index == 0 else "NONE")
 
 
 classes = (LoreForBlenderPreferences,)

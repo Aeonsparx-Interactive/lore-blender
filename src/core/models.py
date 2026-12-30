@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .errors import LoreError
+from .i18n import iface_
 
 ZERO_HASH = "0" * 64
 
@@ -65,7 +66,7 @@ class RepoInfo:
     @property
     def revision_short(self) -> str:
         if _is_zero_hash(self.revision):
-            return "no commits"
+            return iface_("no commits")
         return self.revision[:8]
 
     @property
@@ -114,33 +115,33 @@ class FileStatus:
 
     def label(self) -> str:
         if self.is_conflicted:
-            return "Conflict"
+            return iface_("Conflict")
 
         if self.action == "add":
             if self.staged and self.dirty:
-                return "Staged new file + newer edits"
+                return iface_("Staged new file + newer edits")
             if self.staged:
-                return "Staged new file"
-            return "New (not in depot)"
+                return iface_("Staged new file")
+            return iface_("New (not in depot)")
 
         if self.action == "delete":
             if self.staged and self.dirty:
-                return "Staged deletion + missing file"
+                return iface_("Staged deletion + missing file")
             if self.staged:
-                return "Staged deletion"
-            return "Deleted from disk"
+                return iface_("Staged deletion")
+            return iface_("Deleted from disk")
 
         if self.staged and self.dirty:
-            return "Staged + newer edits"
+            return iface_("Staged + newer edits")
         if self.staged:
-            return "Staged for commit"
+            return iface_("Staged for commit")
         if self.dirty:
             if self.action == "move":
-                return "Moved here"
+                return iface_("Moved here")
             if self.action == "copy":
-                return "Copied here"
-            return "Modified"
-        return "No local Lore changes"
+                return iface_("Copied here")
+            return iface_("Modified")
+        return iface_("No local Lore changes")
 
 
 @dataclass(frozen=True)
@@ -168,11 +169,12 @@ class RevisionEntry:
         return self.revision[:8] if self.revision else ""
 
     def label(self) -> str:
-        message = self.message.strip() or self.action or "(no message)"
-        text = f"#{self.revision_number}  {self.short}  {message}"
-        if len(text) > 64:
-            text = text[:61].rstrip() + "..."
-        return text
+        message = self.message.strip() or self.action or iface_("(no message)")
+        return iface_("#{number}  {short}  {message}").format(
+            number=self.revision_number,
+            short=self.short,
+            message=message,
+        )
 
 
 @dataclass(frozen=True)
@@ -187,11 +189,11 @@ def parse_repository(events: Iterable[dict[str, Any]]) -> RepoInfo:
         if event.get("tagName") == "repositoryStatusRevision":
             revision_event = event
     if revision_event is None:
-        raise LoreError("Lore returned no repository status.")
+        raise LoreError(iface_("Lore returned no repository status."))
 
     data = revision_event.get("data")
     if not isinstance(data, dict):
-        raise LoreError("Lore returned malformed repository status.")
+        raise LoreError(iface_("Lore returned malformed repository status."))
 
     return RepoInfo(
         repository_id=_text(data.get("repository")),
@@ -443,5 +445,7 @@ def current_staged_entry(
 def format_staged_others(entries: Sequence[FileStatus], limit: int = 3) -> str:
     lines = [entry.path for entry in entries[:limit]]
     if len(entries) > limit:
-        lines.append(f"... and {len(entries) - limit} more")
+        lines.append(
+            iface_("... and {count} more").format(count=len(entries) - limit)
+        )
     return "\n".join(lines)

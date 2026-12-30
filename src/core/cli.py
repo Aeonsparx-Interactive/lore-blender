@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .errors import LoreError
+from .i18n import iface_
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -54,21 +55,23 @@ def resolve_executable(override: str) -> ExecutableResolution:
                 configured=configured,
                 path=None,
                 source="preference",
-                error="The configured Lore executable must be an absolute path.",
+                error=iface_("The configured Lore executable must be an absolute path."),
             )
         if not candidate.is_file():
             return ExecutableResolution(
                 configured=configured,
                 path=None,
                 source="preference",
-                error="The configured Lore executable does not exist or is not a file.",
+                error=iface_(
+                    "The configured Lore executable does not exist or is not a file."
+                ),
             )
         if os.name != "nt" and not os.access(candidate, os.X_OK):
             return ExecutableResolution(
                 configured=configured,
                 path=None,
                 source="preference",
-                error="The configured Lore executable is not executable.",
+                error=iface_("The configured Lore executable is not executable."),
             )
         return ExecutableResolution(
             configured=configured,
@@ -82,7 +85,7 @@ def resolve_executable(override: str) -> ExecutableResolution:
             configured="",
             path=None,
             source="path",
-            error=(
+            error=iface_(
                 "Lore CLI was not found. Install Lore and make it available on PATH, "
                 "or choose the lore executable below."
             ),
@@ -285,12 +288,12 @@ def run_lore(
 def _service_or_busy_message(message: str, code: int | None) -> str:
     lowered = message.lower()
     if code == 32 or "lore service unavailable" in lowered:
-        return (
+        return iface_(
             "Lore service is unavailable. Start or restart the configured Lore service, "
             "or turn off automatic service use in Lore."
         )
     if code == 55 or "another command or process" in lowered:
-        return "Lore is busy with another command. Wait a moment and try again."
+        return iface_("Lore is busy with another command. Wait a moment and try again.")
     return ""
 
 
@@ -300,7 +303,10 @@ def raise_on_failure(result: CommandResult, summary: str) -> None:
     if result.successful:
         return
     if result.timed_out:
-        raise LoreError(f"{summary} timed out.", "Lore did not answer in time.")
+        raise LoreError(
+            iface_("{action} timed out.").format(action=iface_(summary)),
+            iface_("Lore did not answer in time."),
+        )
 
     message = result.first_error_message()
     code = result.error_code()
@@ -310,12 +316,12 @@ def raise_on_failure(result: CommandResult, summary: str) -> None:
         raise LoreError(mapped, message, code=code)
     if code == 89 or "repository not found" in message.lower():
         raise LoreError(
-            "This file is not inside a Lore workspace.",
+            iface_("This file is not inside a Lore workspace."),
             message,
             code=code,
         )
 
-    raise LoreError(summary, message, code=code)
+    raise LoreError(iface_(summary), message, code=code)
 
 
 def probe_version(executable: str, *, timeout: float = 10.0) -> str:
@@ -336,10 +342,13 @@ def probe_version(executable: str, *, timeout: float = 10.0) -> str:
             options["creationflags"] = CREATE_NO_WINDOW
         completed = subprocess.run([executable, "--version"], **options)
     except subprocess.TimeoutExpired as exc:
-        raise LoreError("Lore did not respond to the version check.", str(exc)) from exc
+        raise LoreError(
+            iface_("Lore did not respond to the version check."),
+            str(exc),
+        ) from exc
     except OSError as exc:
         raise LoreError(
-            "The configured Lore executable could not be started.",
+            iface_("The configured Lore executable could not be started."),
             str(exc),
         ) from exc
 
@@ -347,12 +356,15 @@ def probe_version(executable: str, *, timeout: float = 10.0) -> str:
     first_line = output.splitlines()[0].strip() if output else ""
     if completed.returncode != 0:
         raise LoreError(
-            "The configured Lore executable did not run correctly.",
-            output or f"Process exited with code {completed.returncode}.",
+            iface_("The configured Lore executable did not run correctly."),
+            output
+            or iface_("Process exited with code {code}.").format(
+                code=completed.returncode
+            ),
         )
     if not first_line.lower().startswith("lore"):
         raise LoreError(
-            "The configured file does not look like the Lore CLI.",
-            output or "No version output was returned.",
+            iface_("The configured file does not look like the Lore CLI."),
+            output or iface_("No version output was returned."),
         )
     return first_line

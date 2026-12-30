@@ -18,6 +18,7 @@ from typing import Iterable, Sequence
 
 from . import models
 from .errors import LoreError
+from .i18n import iface_
 
 
 def instance_view_path(repo_root: str | os.PathLike[str]) -> str:
@@ -34,7 +35,10 @@ def read_instance_view(repo_root: str | os.PathLike[str]) -> str | None:
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError) as exc:
-        raise LoreError("The Lore view filter could not be read.", str(exc)) from exc
+        raise LoreError(
+            iface_("The Lore view filter could not be read."),
+            str(exc),
+        ) from exc
 
 
 def _resolve_relative_link(blend_file: str, library_path: str) -> str | None:

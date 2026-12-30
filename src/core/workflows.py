@@ -14,16 +14,40 @@ from typing import Any, Sequence
 
 from . import cli, models, views
 from .errors import LoreError
+from .i18n import iface_
 from .models import BranchEntry, FileStatus, RepoInfo, RepositorySnapshot, RevisionEntry
 
-STATUS_ACTION = "Reading Lore status"
-STAGE_ACTION = "Staging the current file"
-COMMIT_ACTION = "Committing the current file"
-SWITCH_ACTION = "Switching branches"
-DISCARD_ACTION = "Restoring the file from Lore"
-VIEW_ACTION = "Synchronizing the Lore view"
-HISTORY_ACTION = "Reading the file's revisions"
-EXTRACT_ACTION = "Reading the selected revision"
+
+def status_action() -> str:
+    return iface_("Reading Lore status")
+
+
+def stage_action() -> str:
+    return iface_("Staging the current file")
+
+
+def commit_action() -> str:
+    return iface_("Committing the current file")
+
+
+def switch_action() -> str:
+    return iface_("Switching branches")
+
+
+def discard_action() -> str:
+    return iface_("Restoring the file from Lore")
+
+
+def view_action() -> str:
+    return iface_("Synchronizing the Lore view")
+
+
+def history_action() -> str:
+    return iface_("Reading the file's revisions")
+
+
+def extract_action() -> str:
+    return iface_("Reading the selected revision")
 
 #: How many file revisions the picker offers.  Enough to cover recent work
 #: without making the dropdown unwieldy.
@@ -68,7 +92,7 @@ class SyncViewOutcome:
 def _working_directory(blend_file: str) -> str:
     directory = os.path.dirname(os.path.abspath(blend_file))
     if not os.path.isdir(directory):
-        raise LoreError("The folder containing the current .blend no longer exists.")
+        raise LoreError(iface_("The folder containing the current .blend no longer exists."))
     return directory
 
 
@@ -80,8 +104,8 @@ def _require_repo_root(blend_file: str) -> str:
     root = models.find_repo_root(blend_file)
     if root is None:
         raise LoreError(
-            "Could not find the Lore workspace for the current file.",
-            "The file must live under a directory containing a .lore folder.",
+            iface_("Could not find the Lore workspace for the current file."),
+            iface_("The file must live under a directory containing a .lore folder."),
         )
     return os.fspath(root)
 
@@ -90,8 +114,8 @@ def _require_relative_path(blend_file: str) -> str:
     relative = _relative_path(blend_file)
     if relative is None:
         raise LoreError(
-            "Could not find the Lore workspace for the current file.",
-            "The file must live under a directory containing a .lore folder.",
+            iface_("Could not find the Lore workspace for the current file."),
+            iface_("The file must live under a directory containing a .lore folder."),
         )
     return relative
 
@@ -112,7 +136,7 @@ def _run_status_for_file(
         cwd=_working_directory(blend_file),
         local=True,
     )
-    cli.raise_on_failure(result, STATUS_ACTION)
+    cli.raise_on_failure(result, status_action())
     relative = _relative_path(blend_file)
     snapshot = models.parse_snapshot(result.events, relative)
     return snapshot.repo, snapshot.file
@@ -125,7 +149,7 @@ def _run_full_status(executable: str, blend_file: str) -> tuple[RepoInfo, list[d
         cwd=_working_directory(blend_file),
         local=True,
     )
-    cli.raise_on_failure(result, STATUS_ACTION)
+    cli.raise_on_failure(result, status_action())
     return models.parse_repository(result.events), list(result.events)
 
 
@@ -147,7 +171,7 @@ def refresh_status(
     cwd = _working_directory(blend_file)
     args = ["status", "--scan", "--", blend_file]
     result = cli.run_lore(executable, args, cwd=cwd, local=True)
-    cli.raise_on_failure(result, STATUS_ACTION)
+    cli.raise_on_failure(result, status_action())
     relative = _relative_path(blend_file)
     snapshot = models.parse_snapshot(result.events, relative)
 
@@ -160,7 +184,10 @@ def refresh_status(
             cwd=cwd,
             local=True,
         )
-        cli.raise_on_failure(branch_result, "Reading the local branch list")
+        cli.raise_on_failure(
+            branch_result,
+            iface_("Reading the local branch list"),
+        )
         branches = tuple(
             branch for branch in models.parse_branches(branch_result.events) if not branch.archived
         )
@@ -209,7 +236,7 @@ def list_file_revisions(
         message = result.first_error_message().lower()
         if result.error_code() == 82 or "file not found" in message:
             return ()
-        cli.raise_on_failure(result, HISTORY_ACTION)
+        cli.raise_on_failure(result, history_action())
     # Lore treats LENGTH as a hop count and may include one extra revision;
     # cap the list so the picker shows at most ``limit`` entries.
     return tuple(models.parse_file_history(result.events))[:limit]
@@ -230,14 +257,14 @@ def write_revision_file(
 
     revision = (revision or "").strip()
     if not revision:
-        raise LoreError("Choose a Lore revision to diff.")
+        raise LoreError(iface_("Choose a Lore revision to diff."))
     _require_relative_path(blend_file)
     cwd = _working_directory(blend_file)
     blend_path = os.path.abspath(blend_file)
     output_path = os.path.abspath(output_path)
     if os.path.exists(output_path):
         raise LoreError(
-            "The temporary revision file already exists.",
+            iface_("The temporary revision file already exists."),
             output_path,
         )
 
@@ -255,10 +282,10 @@ def write_revision_file(
         ],
         cwd=cwd,
     )
-    cli.raise_on_failure(result, EXTRACT_ACTION)
+    cli.raise_on_failure(result, extract_action())
     if not os.path.isfile(output_path):
         raise LoreError(
-            "Lore did not write the selected revision.",
+            iface_("Lore did not write the selected revision."),
             output_path,
         )
 
@@ -266,16 +293,21 @@ def write_revision_file(
 def _ensure_not_pending_merge(repo: RepoInfo, action: str) -> None:
     if repo.pending_merge:
         raise LoreError(
-            f"A merge is in progress. {action} is disabled until the merge is finished.",
-            "Use Lore to finish or abort the pending merge first.",
+            iface_(
+                "A merge is in progress. {action} is disabled until the merge is "
+                "finished."
+            ).format(action=iface_(action)),
+            iface_("Use Lore to finish or abort the pending merge first."),
         )
 
 
 def _ensure_not_conflicted(file: FileStatus | None, filename: str, action: str) -> None:
     if file is not None and file.is_conflicted:
         raise LoreError(
-            f"{filename} has an unresolved conflict.",
-            f"Resolve the conflict with Lore before {action}.",
+            iface_("{file} has an unresolved conflict.").format(file=filename),
+            iface_("Resolve the conflict with Lore before {action}.").format(
+                action=iface_(action)
+            ),
         )
 
 
@@ -293,11 +325,11 @@ def commit_file(executable: str, blend_file: str, message: str) -> CommitOutcome
 
     message = (message or "").strip()
     if not message:
-        raise LoreError("Enter a commit message.")
+        raise LoreError(iface_("Enter a commit message."))
     if not os.path.isfile(blend_file):
         raise LoreError(
-            "The current .blend is missing from disk.",
-            "Save the file again before committing it.",
+            iface_("The current .blend is missing from disk."),
+            iface_("Save the file again before committing it."),
         )
 
     relative = _require_relative_path(blend_file)
@@ -307,51 +339,60 @@ def commit_file(executable: str, blend_file: str, message: str) -> CommitOutcome
     # Preflight before staging: the current file may already be staged, but
     # nothing else may be.
     repo, events = _run_full_status(executable, blend_file)
-    _ensure_not_pending_merge(repo, "Committing")
+    _ensure_not_pending_merge(repo, iface_("Committing"))
     current = models.select_file_status(events, relative)
-    _ensure_not_conflicted(current, filename, "committing")
+    _ensure_not_conflicted(current, filename, iface_("committing"))
     other_staged = models.staged_entries_elsewhere(events, relative)
     if other_staged:
         raise LoreError(
-            "Other files are already staged, and Lore commits every staged file.",
-            "Stage or unstage them with Lore so that only this .blend is staged:\n"
-            + models.format_staged_others(other_staged),
+            iface_("Other files are already staged, and Lore commits every staged file."),
+            iface_(
+                "Stage or unstage them with Lore so that only this .blend is staged:\n"
+                "{paths}"
+            ).format(paths=models.format_staged_others(other_staged)),
         )
 
     # Read the file against the current revision before staging it.  This
     # catches a conflict or a file that disappeared between the save and now.
     repo, file_status = _run_status_for_file(executable, blend_file, scan=True)
-    _ensure_not_pending_merge(repo, "Committing")
-    _ensure_not_conflicted(file_status, filename, "committing")
+    _ensure_not_pending_merge(repo, iface_("Committing"))
+    _ensure_not_conflicted(file_status, filename, iface_("committing"))
     if file_status is not None and file_status.is_deleted and not os.path.isfile(blend_file):
-        raise LoreError("The current .blend is missing from disk. Save it again before committing.")
+        raise LoreError(
+            iface_(
+                "The current .blend is missing from disk. Save it again before "
+                "committing."
+            )
+        )
 
     stage_result = cli.run_lore(
         executable,
         ["stage", "--", blend_file],
         cwd=cwd,
     )
-    cli.raise_on_failure(stage_result, STAGE_ACTION)
+    cli.raise_on_failure(stage_result, stage_action())
 
     # Verify immediately before commit.  A concurrent writer could have
     # staged another path; in that case only undo our own staging and abort.
     repo_after, events_after = _run_full_status(executable, blend_file)
-    _ensure_not_pending_merge(repo_after, "Committing")
+    _ensure_not_pending_merge(repo_after, iface_("Committing"))
     other_staged = models.staged_entries_elsewhere(events_after, relative)
     current_staged = models.current_staged_entry(events_after, relative)
     if other_staged:
         rollback_note = _rollback_current_staging(executable, cwd, blend_file)
         raise LoreError(
-            "Another file became staged, so the commit was cancelled.",
-            "Only this .blend may be committed by this add-on."
+            iface_("Another file became staged, so the commit was cancelled."),
+            iface_("Only this .blend may be committed by this add-on.")
             + rollback_note
-            + "\nOther staged paths:\n"
+            + "\n"
+            + iface_("Other staged paths:")
+            + "\n"
             + models.format_staged_others(other_staged),
         )
     if current_staged is None:
         raise LoreError(
-            "No changes to commit for this file.",
-            "Lore found nothing new to stage for the .blend.",
+            iface_("No changes to commit for this file."),
+            iface_("Lore found nothing new to stage for the .blend."),
         )
 
     commit_result = cli.run_lore(
@@ -359,7 +400,7 @@ def commit_file(executable: str, blend_file: str, message: str) -> CommitOutcome
         ["commit", "--", message],
         cwd=cwd,
     )
-    cli.raise_on_failure(commit_result, COMMIT_ACTION)
+    cli.raise_on_failure(commit_result, commit_action())
 
     revision = ""
     revision_number = 0
@@ -387,10 +428,12 @@ def _rollback_current_staging(executable: str, cwd: str, blend_file: str) -> str
             ["file", "unstage", "--", blend_file],
             cwd=cwd,
         )
-        cli.raise_on_failure(result, "Undoing the current file's staging")
-        return "\nThe current file was unstaged again."
+        cli.raise_on_failure(result, iface_("Undoing the current file's staging"))
+        return "\n" + iface_("The current file was unstaged again.")
     except LoreError as exc:
-        return f"\nThe current file could not be unstaged: {exc.summary}"
+        return "\n" + iface_("The current file could not be unstaged: {error}").format(
+            error=exc.summary
+        )
 
 
 def switch_branch(executable: str, blend_file: str, branch_name: str) -> SwitchOutcome:
@@ -398,20 +441,22 @@ def switch_branch(executable: str, blend_file: str, branch_name: str) -> SwitchO
 
     branch_name = (branch_name or "").strip()
     if not branch_name:
-        raise LoreError("Choose a branch to switch to.")
+        raise LoreError(iface_("Choose a branch to switch to."))
     if not os.path.isfile(blend_file):
         raise LoreError(
-            "The current .blend is missing from disk.",
-            "Restore the file before switching branches.",
+            iface_("The current .blend is missing from disk."),
+            iface_("Restore the file before switching branches."),
         )
 
     cwd = _working_directory(blend_file)
     filename = _filename(blend_file)
     repo, file_status = _run_status_for_file(executable, blend_file, scan=True)
-    _ensure_not_pending_merge(repo, "Switching branches")
-    _ensure_not_conflicted(file_status, filename, "switching branches")
+    _ensure_not_pending_merge(repo, iface_("Switching branches"))
+    _ensure_not_conflicted(file_status, filename, iface_("switching branches"))
     if repo.branch_name == branch_name:
-        raise LoreError(f"Already on branch {branch_name}.")
+        raise LoreError(
+            iface_("Already on branch {branch}.").format(branch=branch_name)
+        )
     if file_status is not None and (
         file_status.staged
         or file_status.dirty
@@ -419,8 +464,11 @@ def switch_branch(executable: str, blend_file: str, branch_name: str) -> SwitchO
         or file_status.is_deleted
     ):
         raise LoreError(
-            "The current .blend has local Lore changes.",
-            "Commit or discard them before switching branches, then reload and try again.",
+            iface_("The current .blend has local Lore changes."),
+            iface_(
+                "Commit or discard them before switching branches, then reload and try "
+                "again."
+            ),
         )
 
     result = cli.run_lore(
@@ -428,7 +476,7 @@ def switch_branch(executable: str, blend_file: str, branch_name: str) -> SwitchO
         ["branch", "switch", "--", branch_name],
         cwd=cwd,
     )
-    cli.raise_on_failure(result, SWITCH_ACTION)
+    cli.raise_on_failure(result, switch_action())
     target_name = branch_name
     for event in result.events_named("branchSwitchEnd"):
         data = event.get("data")
@@ -450,17 +498,22 @@ def discard_file(executable: str, blend_file: str) -> DiscardOutcome:
     cwd = _working_directory(blend_file)
     filename = _filename(blend_file)
     repo, file_status = _run_status_for_file(executable, blend_file, scan=True)
-    _ensure_not_pending_merge(repo, "Discarding local changes")
-    _ensure_not_conflicted(file_status, filename, "discarding changes")
+    _ensure_not_pending_merge(repo, iface_("Discarding local changes"))
+    _ensure_not_conflicted(file_status, filename, iface_("discarding changes"))
 
     if file_status is None:
         return DiscardOutcome(had_local_changes=False, was_staged=False, reset_ran=False)
 
     if file_status.is_new:
         raise LoreError(
-            "This file has no committed version in Lore, so there is nothing to restore.",
-            "The add-on will not delete a new or untracked file. Commit it first, "
-            "or use Blender's own revert command for unsaved data.",
+            iface_(
+                "This file has no committed version in Lore, so there is nothing to "
+                "restore."
+            ),
+            iface_(
+                "The add-on will not delete a new or untracked file. Commit it first, "
+                "or use Blender's own revert command for unsaved data."
+            ),
         )
 
     was_staged = file_status.staged
@@ -470,14 +523,17 @@ def discard_file(executable: str, blend_file: str) -> DiscardOutcome:
             ["file", "unstage", "--", blend_file],
             cwd=cwd,
         )
-        cli.raise_on_failure(unstage_result, "Unstaging the current file")
+        cli.raise_on_failure(
+            unstage_result,
+            iface_("Unstaging the current file"),
+        )
 
     reset_result = cli.run_lore(
         executable,
         ["file", "reset", "--", blend_file],
         cwd=cwd,
     )
-    cli.raise_on_failure(reset_result, DISCARD_ACTION)
+    cli.raise_on_failure(reset_result, discard_action())
     return DiscardOutcome(
         had_local_changes=file_status.has_content_change or was_staged,
         was_staged=was_staged,
@@ -511,20 +567,25 @@ def sync_view_for_libraries(
         seen.add(key)
         paths.append(normalized)
     if not paths:
-        raise LoreError("No missing linked libraries to add to the Lore view.")
+        raise LoreError(iface_("No missing linked libraries to add to the Lore view."))
 
     root = _require_repo_root(blend_file)
     existing_view = views.read_instance_view(root)
     if existing_view is None:
         raise LoreError(
-            "This Lore workspace has no view filter.",
-            "The whole repository is already materialized, so there is no view to update.",
+            iface_("This Lore workspace has no view filter."),
+            iface_(
+                "The whole repository is already materialized, so there is no view to "
+                "update."
+            ),
         )
     if not views.view_has_exclusions(existing_view):
         raise LoreError(
-            "The Lore view filter has no exclusions.",
-            "A view that only re-includes paths has no effect; add an exclusion such as "
-            "'/*' or '/path' to the view first.",
+            iface_("The Lore view filter has no exclusions."),
+            iface_(
+                "A view that only re-includes paths has no effect; add an exclusion "
+                "such as '/*' or '/path' to the view first."
+            ),
         )
 
     update = views.updated_view_content(existing_view, paths)
@@ -543,7 +604,10 @@ def sync_view_for_libraries(
                 delete=False,
             )
         except OSError as exc:
-            raise LoreError("The Lore view filter could not be written.", str(exc)) from exc
+            raise LoreError(
+                iface_("The Lore view filter could not be written."),
+                str(exc),
+            ) from exc
         temp_path = handle.name
         try:
             handle.write(update.content)
@@ -555,7 +619,7 @@ def sync_view_for_libraries(
             ["sync", "--view", temp_path],
             cwd=cwd,
         )
-        cli.raise_on_failure(result, VIEW_ACTION)
+        cli.raise_on_failure(result, view_action())
     finally:
         if temp_path:
             try:

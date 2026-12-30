@@ -17,9 +17,10 @@ from . import (
     panels,
     preferences,
     runtime,
+    translations,
     ui_utils,
 )
-from .core import blendiff, cli, errors, models, views, workflows
+from .core import blendiff, cli, errors, i18n, models, views, workflows
 
 if _needs_reload:
     import importlib
@@ -27,6 +28,7 @@ if _needs_reload:
     # Dependencies first: reloading a module re-executes it in place, so
     # dependents re-import names from the already refreshed modules.
     for _module in (
+        i18n,
         errors,
         models,
         cli,
@@ -35,6 +37,7 @@ if _needs_reload:
         blendiff,
         ui_utils,
         blendiff_support,
+        translations,
         runtime,
         actions,
         preferences,
@@ -69,6 +72,11 @@ def _startup_refresh():
 
 
 def register():
+    try:
+        bpy.app.translations.register(__name__, translations.translations_dict)
+    except (ValueError, RuntimeError):
+        pass
+
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
 
@@ -106,3 +114,8 @@ def unregister():
 
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
+
+    try:
+        bpy.app.translations.unregister(__name__)
+    except (ValueError, RuntimeError):
+        pass

@@ -7,20 +7,16 @@ import os
 import bpy
 
 from . import actions, blendiff_support, runtime
-from .ui_utils import shorten_middle, wrapped_lines
+from .core.i18n import iface_
+from .ui_utils import draw_wrapped_label, shorten_middle_ui
 
 
-def _error_box(layout, heading: str, text: str, *, width: int = 42, max_lines: int = 6) -> None:
+def _error_box(layout, context, heading: str, text: str) -> None:
     box = layout.box()
     box.alert = True
-    for index, line in enumerate(wrapped_lines(heading, width=width, max_lines=2)):
-        row = box.row()
-        row.alert = True
-        row.label(text=line, icon="ERROR" if index == 0 else "NONE")
-    for line in wrapped_lines(text, width=width, max_lines=max_lines):
-        row = box.row()
-        row.alert = True
-        row.label(text=line)
+    draw_wrapped_label(box, context, heading, icon="ERROR", alert=True)
+    if text:
+        draw_wrapped_label(box, context, text, alert=True)
 
 
 class LORE_PT_main(bpy.types.Panel):
@@ -39,22 +35,24 @@ class LORE_PT_main(bpy.types.Panel):
         if not resolution.ok:
             _error_box(
                 layout,
-                "Lore CLI is not available.",
-                resolution.error or "Set the Lore executable in Add-on Preferences.",
-                width=42,
+                context,
+                iface_("Lore CLI is not available."),
+                resolution.error or iface_("Set the Lore executable in Add-on Preferences."),
             )
             layout.operator("lore.open_preferences", icon="PREFERENCES")
             return
 
         if not file_path:
             box = layout.box()
-            box.label(text="No saved .blend file", icon="FILE_BLEND")
-            for line in wrapped_lines(
-                "Save the current scene inside a Lore workspace. The add-on manages only "
-                "the saved .blend file.",
-                width=42,
-            ):
-                box.label(text=line)
+            box.label(text=iface_("No saved .blend file"), icon="FILE_BLEND")
+            draw_wrapped_label(
+                box,
+                context,
+                iface_(
+                    "Save the current scene inside a Lore workspace. The add-on manages "
+                    "only the saved .blend file."
+                ),
+            )
             return
 
         bundle = runtime.current_bundle()
@@ -64,15 +62,28 @@ class LORE_PT_main(bpy.types.Panel):
         file_exists = os.path.isfile(file_path)
 
         header = layout.row()
-        header.label(text=shorten_middle(os.path.basename(file_path), 36), icon="FILE_BLEND")
+        header.label(
+            text=shorten_middle_ui(os.path.basename(file_path), context),
+            icon="FILE_BLEND",
+        )
 
         status_error = runtime.current_status_error()
         if bundle is None and status_error:
-            _error_box(layout, "Lore status is unavailable.", status_error, width=42)
+            _error_box(layout, context, iface_("Lore status is unavailable."), status_error)
         elif bundle is None and (runtime.status_is_loading() or busy):
-            layout.label(text="Reading Lore status...", icon="INFO")
+            draw_wrapped_label(
+                layout,
+                context,
+                iface_("Reading Lore status..."),
+                icon="INFO",
+            )
         elif bundle is None:
-            layout.label(text="Waiting for Lore status...", icon="INFO")
+            draw_wrapped_label(
+                layout,
+                context,
+                iface_("Waiting for Lore status..."),
+                icon="INFO",
+            )
 
         if bundle is not None:
             snapshot = bundle.snapshot
@@ -80,35 +91,43 @@ class LORE_PT_main(bpy.types.Panel):
             file_status = snapshot.file
 
             info = layout.box()
-            info.label(text=f"Branch: {repo.branch_name or '(unknown)'}")
+            info.label(
+                text=iface_("Branch: {branch}").format(
+                    branch=repo.branch_name or iface_("(unknown)")
+                )
+            )
             if repo.revision_number == 0:
-                info.label(text="Revision: no commits")
+                info.label(text=iface_("Revision: no commits"))
             else:
-                info.label(text=f"Revision: #{repo.revision_number}  {repo.revision_short}")
+                info.label(
+                    text=iface_("Revision: #{number}  {hash}").format(
+                        number=repo.revision_number,
+                        hash=repo.revision_short,
+                    )
+                )
 
             if file_status is None:
-                state_text = "No local Lore changes"
+                state_text = iface_("No local Lore changes")
             else:
                 state_text = file_status.label()
-            info.label(text=f"File: {state_text}", icon="INFO")
+            info.label(text=iface_("File: {state}").format(state=state_text), icon="INFO")
 
             if unsaved:
                 row = info.row()
                 row.alert = True
-                row.label(text="Blender has unsaved changes", icon="FILE_BLEND")
+                row.label(text=iface_("Blender has unsaved changes"), icon="FILE_BLEND")
 
             if repo.pending_merge:
                 row = info.row()
                 row.alert = True
-                row.label(text="A merge is pending", icon="ERROR")
+                row.label(text=iface_("A merge is pending"), icon="ERROR")
 
             if bundle.branch_error:
                 _error_box(
                     layout,
-                    "The local branch list could not be read.",
+                    context,
+                    iface_("The local branch list could not be read."),
                     bundle.branch_error,
-                    width=42,
-                    max_lines=4,
                 )
 
             if (
@@ -116,7 +135,10 @@ class LORE_PT_main(bpy.types.Panel):
                 and file_status.is_new
                 and not file_status.is_conflicted
             ):
-                info.label(text="New file: commit it to add it to Lore", icon="INFO")
+                info.label(
+                    text=iface_("New file: commit it to add it to Lore"),
+                    icon="INFO",
+                )
 
         if busy_label:
             row = layout.row()
@@ -128,17 +150,20 @@ class LORE_PT_main(bpy.types.Panel):
             if notice.is_error:
                 box.alert = True
             icon = "ERROR" if notice.is_error else "CHECKMARK"
-            for index, line in enumerate(wrapped_lines(notice.message, width=42, max_lines=3)):
-                row = box.row()
-                if notice.is_error:
-                    row.alert = True
-                row.label(text=line, icon=icon if index == 0 else "NONE")
+            draw_wrapped_label(
+                box,
+                context,
+                notice.message,
+                icon=icon,
+                alert=notice.is_error,
+            )
             if notice.detail:
-                for line in wrapped_lines(notice.detail, width=42, max_lines=4):
-                    row = box.row()
-                    if notice.is_error:
-                        row.alert = True
-                    row.label(text=line)
+                draw_wrapped_label(
+                    box,
+                    context,
+                    notice.detail,
+                    alert=notice.is_error,
+                )
 
         layout.separator()
         buttons_busy = busy
@@ -211,8 +236,7 @@ class LORE_PT_main(bpy.types.Panel):
             and not diff_avail.allowed
             and (not support.ready or bundle is not None)
         ):
-            for line in wrapped_lines(diff_avail.reason, width=42, max_lines=3):
-                layout.label(text=line, icon="INFO")
+            draw_wrapped_label(layout, context, diff_avail.reason, icon="INFO")
 
         if bundle is not None and not busy:
             hints: list[str] = []
@@ -228,7 +252,9 @@ class LORE_PT_main(bpy.types.Panel):
                     or bundle.snapshot.file.is_new
                 )
             ):
-                hints.append("Commit or discard this file before switching branches.")
+                hints.append(
+                    iface_("Commit or discard this file before switching branches.")
+                )
             if (
                 not branch_avail.allowed
                 and not unsaved
@@ -236,17 +262,17 @@ class LORE_PT_main(bpy.types.Panel):
                 and not bundle.branch_error
                 and not bundle.snapshot.repo.pending_merge
             ):
-                hints.append("There is no other local branch to switch to.")
+                hints.append(iface_("There is no other local branch to switch to."))
             for hint in hints:
-                for line in wrapped_lines(hint, width=42, max_lines=2):
-                    layout.label(text=line, icon="INFO")
+                draw_wrapped_label(layout, context, hint, icon="INFO")
 
         layout.separator()
-        for line in wrapped_lines(
-            "Commits are local. Use Lore separately when you need to push.",
-            width=42,
-        ):
-            layout.label(text=line, icon="INFO")
+        draw_wrapped_label(
+            layout,
+            context,
+            iface_("Commits are local. Use Lore separately when you need to push."),
+            icon="INFO",
+        )
 
 
 classes = (LORE_PT_main,)
