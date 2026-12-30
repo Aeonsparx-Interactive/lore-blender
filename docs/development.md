@@ -24,6 +24,45 @@ global configurations under `.tmp/`, run local commits only, and clean up
 after themselves. A dedicated service test starts and stops its own Lore
 service on a unique socket; it does not use or alter a user's running service.
 
+### Local development with script reloading
+
+Instead of rebuilding and reinstalling the ZIP for every edit, point Blender's
+extension directory at `src/` and reload scripts inside the running Blender:
+
+1. Link this repository's `src/` into the extension directory of your Blender
+   user profile (once). The link must be named `lore_for_blender`, matching
+   the extension id:
+
+   ```powershell
+   # Windows (cmd): junction, no administrator rights required
+   mklink /J "%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\lore_for_blender" "<repo>\src"
+   ```
+
+   ```sh
+   # macOS / Linux
+   ln -s "<repo>/src" "$HOME/Library/Application Support/Blender/5.2/extensions/user_default/lore_for_blender"
+   ln -s "<repo>/src" "$HOME/.config/blender/5.2/extensions/user_default/lore_for_blender"
+   ```
+
+   Blender 4.2+ reads extensions from this directory; use your installed
+   Blender version in place of `5.2`. If the extension was previously
+   installed from the ZIP into the same profile, remove that copy first.
+
+2. Start Blender without `--factory-startup` and enable **Lore for Blender**
+   in **Preferences > Add-ons** (only needed once).
+
+3. Edit any file under `src/`, then press **F8** in Blender (the default
+   shortcut for **Reload Scripts**; also available from **F3 > Reload
+   Scripts**). Blender unregisters the add-on, re-executes `src/__init__.py`,
+   which reloads every submodule in dependency order, and registers the fresh
+   classes. Panel notices and status are reset because the add-on runtime is
+   rebuilt.
+
+Reloading is refused while a modal operator is running; let the current
+operation finish or cancel it first. `tests/` scripts and
+`src/blendiff_capture.py` run in fresh processes and pick up edits without a
+reload.
+
 ### Manual Blender GUI checks
 
 The repository also contains scripts used to verify registration, panels,

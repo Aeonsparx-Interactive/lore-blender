@@ -2,9 +2,48 @@
 
 from __future__ import annotations
 
+# Blender's Reload Scripts (F8) re-executes this module but leaves its
+# submodules cached in sys.modules.  Re-executing __init__.py keeps the
+# existing globals, so "bpy" in locals() marks a reload.
+# https://developer.blender.org/docs/handbook/extensions/addon_dev_setup/#reloading-scripts
+_needs_reload = "bpy" in locals()
+
 import bpy
 
-from . import operators, panels, preferences, runtime
+from . import (
+    actions,
+    blendiff_support,
+    operators,
+    panels,
+    preferences,
+    runtime,
+    ui_utils,
+)
+from .core import blendiff, cli, errors, models, views, workflows
+
+if _needs_reload:
+    import importlib
+
+    # Dependencies first: reloading a module re-executes it in place, so
+    # dependents re-import names from the already refreshed modules.
+    for _module in (
+        errors,
+        models,
+        cli,
+        views,
+        workflows,
+        blendiff,
+        ui_utils,
+        blendiff_support,
+        runtime,
+        actions,
+        preferences,
+        panels,
+        operators,
+    ):
+        importlib.reload(_module)
+    del _module
+    print("Lore for Blender: reloaded add-on modules")
 
 _CLASSES = (
     *preferences.classes,
